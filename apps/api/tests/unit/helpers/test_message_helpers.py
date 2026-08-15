@@ -568,6 +568,22 @@ class TestDynamicContextVolatilitySplit:
         assert "- reviewed a PR" in result.volatile_tail.content
 
     @pytest.mark.asyncio
+    @pytest.mark.regression
+    async def test_agenda_only_core_still_leaves_the_stable_core(self) -> None:
+        """A user with an agenda document but no About/conventions documents
+        gets a core context STARTING with the agenda heading (no preceding
+        section, so no ``\n\n`` separator). The churn must still leave the
+        byte-stable slot."""
+        core = f"{_AGENDA_HEADING}\n- ship the cache work"
+        with _dynamic_context_seams(core):
+            result = await build_dynamic_context_messages(user_id="u1", query=None)
+
+        assert result.memory_recall is None
+        assert result.volatile_tail is not None
+        assert _AGENDA_HEADING in result.volatile_tail.content
+        assert "- ship the cache work" in result.volatile_tail.content
+
+    @pytest.mark.asyncio
     async def test_stable_core_is_never_capped(self) -> None:
         """The global cap bounds the volatile tail only. Truncating the stable
         core would churn the cached prefix every time the core grew — the exact

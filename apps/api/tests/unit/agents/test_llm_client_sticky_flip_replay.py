@@ -92,6 +92,32 @@ class TestStickyFlipReplayAccounting:
         mock_record.assert_not_awaited()
 
     @patch("app.agents.llm.client.record_graph_model_call", new_callable=AsyncMock)
+    async def test_failed_replay_is_not_metered_a_second_time(
+        self, mock_record: AsyncMock
+    ) -> None:
+        """When the re-send fails, the first invocation IS the message that
+        lands in graph state — ``LLMAccountingMiddleware`` charges it there, so
+        metering it here as well would double-bill the turn."""
+        runnable = NonCallableMagicMock()
+        runnable.with_retry = MagicMock(return_value=runnable)
+        runnable.ainvoke = AsyncMock(
+            side_effect=[
+                _usage_message("cold", prompt=10_000, cached=0),
+                TimeoutError("replay failed"),
+            ]
+        )
+
+        result = await ainvoke_llm(
+            runnable,
+            [HumanMessage(content="hi")],
+            config={"configurable": {"user_id": "u1", "model_name": "m", "root_request_id": "r1"}},
+            meter_auxiliary=False,
+        )
+
+        assert result.content == "cold"
+        mock_record.assert_not_awaited()
+
+    @patch("app.agents.llm.client.record_graph_model_call", new_callable=AsyncMock)
     async def test_auxiliary_lane_is_left_to_its_usage_handler(
         self, mock_record: AsyncMock
     ) -> None:

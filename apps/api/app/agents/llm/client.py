@@ -729,9 +729,13 @@ async def ainvoke_llm(
                 # valid answer, so keep it instead of cascading into the
                 # fallback.
                 result = discarded
-            # The provider billed both invocations; meter the discarded one
-            # whether or not the re-send succeeded (see _meter_discarded_replay).
-            await _meter_discarded_replay(discarded, config, label, usage_handler)
+            # The provider billed both invocations. Meter the discarded first
+            # invocation only when the replay actually REPLACED it — on failure
+            # ``result`` IS ``discarded``, the same message lands in graph state,
+            # and LLMAccountingMiddleware charges it there; metering it here too
+            # would double-bill the turn (see _meter_discarded_replay).
+            if result is not discarded:
+                await _meter_discarded_replay(discarded, config, label, usage_handler)
         return result
     finally:
         # ``finally``: a failed call still burned the tokens of every attempt the

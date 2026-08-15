@@ -257,10 +257,18 @@ async def _get_core_memory_parts(user_id: str) -> tuple[str, str]:
     # The agenda document churns every turn (reminders fire, deadlines move,
     # owed items resolve) — measured as a per-turn byte-divergence inside the
     # cached prefix; it belongs in the volatile tail. Capped separately so its
-    # own truncation marker is accurate.
+    # own truncation marker is accurate. When the agenda is the ONLY document
+    # there is no preceding section, so no "\n\n" separator exists to split on —
+    # the heading-at-start is matched too, mirroring the recent-activity branch.
     agenda_marker = f"\n\n{_AGENDA_HEADING}"
     agenda_part = ""
-    if agenda_marker in core_context:
+    if core_context.startswith(_AGENDA_HEADING):
+        agenda = core_context[len(_AGENDA_HEADING) :]
+        core_context = ""
+        agenda_part = (
+            f"{_AGENDA_HEADING}{_cap_section(agenda, AGENDA_CAP_CHARS, AGENDA_TRUNC_MARKER)}"
+        )
+    elif agenda_marker in core_context:
         stable, agenda = core_context.split(agenda_marker, 1)
         core_context = stable
         agenda_part = (
