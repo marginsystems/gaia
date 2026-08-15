@@ -6,10 +6,6 @@ import {
   type ApprovalRequestData,
 } from "@shared/chat";
 import {
-  APPROVAL_REQUEST_TOOL_NAME,
-  type ApprovalRequestData,
-} from "@shared/chat";
-import {
   parseOpenUISegments,
   splitByBreaksPreservingFences,
 } from "@shared/utils";
