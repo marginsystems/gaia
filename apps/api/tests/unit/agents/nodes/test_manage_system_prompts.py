@@ -147,12 +147,14 @@ class TestManageSystemPrompts:
 
     def test_volatile_slots_move_to_tail_for_openai_wire(self) -> None:
         """OpenAI-wire providers (OpenRouter / custom — the production default
-        route) accept system messages anywhere, so the volatile slots move
-        AFTER the conversation: ``[static, dynamic, ...conversation, todo,
-        memory_recall, time, memory_volatile]``. The conversation then joins the
-        provider's implicit-cache prefix instead of re-sending uncached every
-        turn, and the per-turn volatile tail sits behind even the clock — it
-        churns hardest, so nothing cacheable may sit behind it.
+        route) accept system messages anywhere, so the churning volatile slots
+        move AFTER the conversation: ``[static, dynamic, memory_recall,
+        ...conversation, todo, time, memory_volatile]``. The byte-stable core
+        memory rides the cached prefix (right after ``dynamic``, ahead of the
+        conversation) while the conversation joins the provider's implicit-cache
+        prefix instead of re-sending uncached every turn, and the per-turn
+        volatile tail sits behind even the clock — it churns hardest, so nothing
+        cacheable may sit behind it.
         """
         msgs = [
             _static("prompt"),
@@ -171,10 +173,10 @@ class TestManageSystemPrompts:
         assert actual == [
             ("system", "prompt"),
             ("system", "ctx"),
+            ("system", "mem"),
             ("human", "hello"),
             ("ai", "reply"),
             ("system", "todo"),
-            ("system", "mem"),
             ("human", "time"),
             ("system", "volatile"),
         ]
@@ -201,8 +203,8 @@ class TestManageSystemPrompts:
         assert actual == [
             ("system", "prompt"),
             ("system", "ctx"),
-            ("system", "todo"),
             ("system", "mem"),
+            ("system", "todo"),
             ("system", "volatile"),
             ("human", "hello"),
             ("human", "time"),

@@ -5,17 +5,17 @@ Keeps exactly ONE message per slot per run. Stacking ten timestamped
 dynamic-context messages across a ten-turn conversation is what shatters the
 LLM's implicit prompt-cache prefix — this node discards every older copy so the
 LLM sees a stable
-`[static_main, dynamic_stable, todo, bg_exec, exec_status, memory_recall,
+`[static_main, dynamic_stable, memory_recall, todo, bg_exec, exec_status,
 ...conversation, time_human]` shape on every turn.
 
 The ordering is deliberate for the implicit prompt cache. Dynamic context is
-split into a byte-stable identity block (``dynamic_stable``, index 1) and a
-volatile ``memory_recall`` block (memory recall / knowledge / skills / todos)
-that churns turn-to-turn: the stable block sits right after the static prompt
-so the ``[static, dynamic_stable]`` prefix is cacheable, while ``memory_recall``
-is pushed to the TAIL of the system block (Gemini only promotes leading
-contiguous SystemMessages to ``system_instruction``, so it must stay in the
-leading block). The current-time HumanMessage is pushed to the TAIL of contents
+split into a byte-stable identity block (``dynamic_stable``, index 1) and the
+byte-stable core-memory block (``memory_recall``): both sit right after the
+static prompt so the ``[static, dynamic_stable, memory_recall]`` prefix is
+cacheable. The churning slots (``todo``, ``bg_exec``, ``exec_status``, the
+per-turn volatile tail) follow after them (and, on OpenAI-wire providers, after
+the conversation) so their per-turn byte drift never shifts the cacheable
+prefix. The current-time HumanMessage is pushed to the TAIL of contents
 (after the whole conversation) — its content ticks every minute, so keeping it
 at the very end lets the append-only history prefix stay byte-stable.
 
@@ -151,8 +151,8 @@ def manage_system_prompts_node(state: State, config: RunnableConfig, store: Base
       ``todo_pre_model_hook``; kept in its own slot so it does not collide with
       the real static prompt when accumulated snapshots exist in state.
     - At most ONE background-executor and ONE executor-status frame are kept.
-    - At most ONE memory-recall system message is kept — the latest. Volatile
-      per-turn content; churns turn-to-turn.
+    - At most ONE memory-recall system message is kept — the latest. Byte-stable
+      core-memory documents; changes only on consolidation.
     - At most ONE time-context HumanMessage is kept — the latest. Emitted each
       turn by ``build_current_time_message``; older copies are dropped so the
       LLM never sees contradictory clocks across a checkpointed thread.
@@ -162,18 +162,19 @@ def manage_system_prompts_node(state: State, config: RunnableConfig, store: Base
     Layout is provider-aware (see ``TAIL_VOLATILE_PROVIDERS``):
 
     - Gemini keeps the legacy leading-block layout
-      ``[static, dynamic_stable, todo, bg_exec, exec_status, memory_recall,
+      ``[static, dynamic_stable, memory_recall, todo, bg_exec, exec_status,
       ...conversation, time]`` — Gemini only accepts system messages in the
       leading contiguous block, and its cache can only cover the stable
-      ``[static, dynamic_stable]`` prefix.
+      ``[static, dynamic_stable, memory_recall]`` prefix.
     - OpenAI-wire providers (OpenRouter / custom — the production default
       route) get the tail layout
-      ``[static, dynamic_stable, ...conversation, todo, bg_exec, exec_status,
-      memory_recall, time]`` — every volatile slot moves AFTER the
-      conversation so the cacheable prefix extends across the whole history.
-      Measured on the real lane: 97% vs 83% hit rate on a growing
-      conversation, because the conversation joins the cached prefix instead
-      of re-sending uncached every turn.
+      ``[static, dynamic_stable, memory_recall, ...conversation, todo,
+      bg_exec, exec_status, time, memory_volatile]`` — the byte-stable core
+      memory stays in the cached prefix (right after ``dynamic_stable``) while
+      the churning volatile slots move AFTER the conversation so the cacheable
+      prefix extends across the whole history. Measured on the real lane: 97%
+      vs 83% hit rate on a growing conversation, because the conversation joins
+      the cached prefix instead of re-sending uncached every turn.
 
     Runs as a pre-model hook so this also fires when a generation is cancelled
     (end-of-graph hooks don't run on cancellation).
@@ -237,14 +238,15 @@ def manage_system_prompts_node(state: State, config: RunnableConfig, store: Base
         # dropped. Preserving original order on multi-turn runs leaves system
         # messages at idx > 0, which wipes out the entire system prompt and
         # kills implicit caching. So we rebuild the list as
-        # ``[static, dynamic_stable, todo_context, background_executor,
-        # executor_status, memory_recall, ...non_system..., time]``. Only
-        # ``[static, dynamic_stable]`` is byte-stable across turns; every slot
-        # after it (``todo_context``, ``background_executor``,
-        # ``executor_status``, ``memory_recall``) carries per-turn churn and so
-        # sits at the tail of ``system_instruction`` where it never shifts the
-        # cacheable prefix. ``memory_recall`` is last in the system block, right
-        # before contents begin.
+        # ``[static, dynamic_stable, memory_recall, todo_context,
+        # background_executor, executor_status, ...non_system..., time]``.
+        # ``[static, dynamic_stable, memory_recall]`` is byte-stable across
+        # turns (the core-memory documents change only on consolidation), so
+        # ``memory_recall`` rides the cached prefix right after the stable
+        # block; every slot after it (``todo_context``,
+        # ``background_executor``, ``executor_status``) carries per-turn churn
+        # and so sits at the tail of ``system_instruction`` where it never
+        # shifts the cacheable prefix.
         #
         # The latest time HumanMessage is pushed to the TAIL of contents (after
         # the whole conversation). Its content ticks every minute; putting it at
@@ -300,13 +302,22 @@ def manage_system_prompts_node(state: State, config: RunnableConfig, store: Base
             filtered.append(static_msg)
         if dynamic_msg is not None:
             filtered.append(dynamic_msg)
-        # Provider-aware placement of the volatile slots: leading-block layout
-        # for Gemini (system messages must stay in the leading run), tail
+        # The byte-stable core-memory block rides the cached prefix directly
+        # after [static, dynamic_stable] — it changes only on consolidation, NOT
+        # per turn, so it must sit AHEAD of the conversation and the churning
+        # status frames. Parking it with the volatile post-conversation slots
+        # pushed the whole uncapped core out of the cached prefix on every
+        # background-executor turn (todo/bg_exec/exec_status churn) and, on the
+        # tail layout, re-sent it uncached on every turn.
+        if memory_recall_msg is not None:
+            filtered.append(memory_recall_msg)
+        # Provider-aware placement of the churning volatile slots: leading-block
+        # layout for Gemini (system messages must stay in the leading run), tail
         # layout for OpenAI-wire providers (system messages are accepted
         # anywhere; the conversation joins the cacheable prefix).
         volatile_msgs = [
             msg
-            for msg in (todo_msg, bg_exec_msg, exec_status_msg, memory_recall_msg)
+            for msg in (todo_msg, bg_exec_msg, exec_status_msg)
             if msg is not None
         ]
         use_tail_layout = agent_configurable(config).get("provider") in TAIL_VOLATILE_PROVIDERS
