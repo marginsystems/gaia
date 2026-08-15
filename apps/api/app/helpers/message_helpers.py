@@ -97,19 +97,23 @@ TRACKED_TODOS_TRUNC_MARKER = "...[tracked todos truncated]..."
 AGENDA_TRUNC_MARKER = "...[agenda truncated, newest commitments kept]..."
 
 
-def _cap_section(text: str, limit: int, marker: str) -> str:
+def _cap_section(
+    text: str, limit: int, marker: str, *, keep: Literal["head", "tail"] = "tail"
+) -> str:
     """Cap a volatile section's size without churning the truncation boundary.
 
     Returns ``text`` unchanged when it fits within ``limit`` characters.
-    Otherwise keeps the LAST ``limit`` characters — for the recent-activity
-    journal and recall results the newest / most-relevant content is at the
-    end — and prepends the static ``marker`` line, so the emitted bytes are
-    stable (marker + exactly ``limit`` chars) no matter how long the source
-    grows.
+    Otherwise keeps ``limit`` characters from one end and prepends the static
+    ``marker`` line, so the emitted bytes are stable (marker + exactly
+    ``limit`` chars) no matter how long the source grows. ``keep`` selects the
+    surviving end: ``"tail"`` for content whose newest/most-relevant items are
+    at the end (the recent-activity journal), ``"head"`` for best-first recall
+    results (per-query memory recall, GAIA knowledge).
     """
     if len(text) <= limit:
         return text
-    return f"{marker}\n{text[-limit:]}"
+    kept = text[:limit] if keep == "head" else text[-limit:]
+    return f"{marker}\n{kept}"
 
 
 def create_system_message(
@@ -663,6 +667,7 @@ async def build_dynamic_context_messages(
                     memories_section.lstrip("\n"),
                     MEMORIES_CAP_CHARS,
                     MEMORIES_TRUNC_MARKER,
+                    keep="head",
                 )
             )
         if gaia_knowledge_section:
@@ -671,6 +676,7 @@ async def build_dynamic_context_messages(
                     gaia_knowledge_section.lstrip("\n"),
                     GAIA_KNOWLEDGE_CAP_CHARS,
                     GAIA_KNOWLEDGE_TRUNC_MARKER,
+                    keep="head",
                 )
             )
         if skills_text:

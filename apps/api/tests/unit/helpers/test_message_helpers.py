@@ -11,6 +11,8 @@ from app.helpers.message_helpers import (
     _AGENDA_HEADING,
     _CORE_MEMORY_HEADING,
     _RECENT_ACTIVITY_HEADING,
+    GAIA_KNOWLEDGE_TRUNC_MARKER,
+    MEMORIES_TRUNC_MARKER,
     MEMORY_RECALL_MAX_CHARS,
     _get_gaia_knowledge_section,
     _get_user_memories_section,
@@ -22,6 +24,7 @@ from app.helpers.message_helpers import (
     format_tool_selection_message,
     format_workflow_execution_message,
 )
+from app.models.memory_models import MemoryEntry, MemorySearchResult
 from app.models.message_models import (
     FileData,
     ReplyToMessageData,
@@ -614,3 +617,57 @@ class TestDynamicContextVolatilitySplit:
         assert content.startswith(_RECENT_ACTIVITY_HEADING)
         assert content.endswith("BANNER-END")
         assert "recall truncated to keep the prompt cache warm" in content
+
+    @pytest.mark.asyncio
+    async def test_per_query_recall_and_knowledge_keep_their_heads_when_capped(self) -> None:
+        """Per-query recall and GAIA knowledge are best-first, so an over-cap
+        section must keep the HEAD (the most relevant entries), not the tail.
+        Only the recent-activity journal has newest-at-the-end ordering."""
+
+        def memory(content: str) -> MemoryEntry:
+            return MemoryEntry(content=content)
+
+        memories = MemorySearchResult(
+            memories=[memory(f"MOST_RELEVANT_{i:02d}" + "-" * 70) for i in range(5)]
+        )
+
+        def knowledge(content: str) -> MagicMock:
+            item = MagicMock()
+            item.content = content
+            return item
+
+        with (
+            patch("app.helpers.message_helpers.memory_engine") as mock_engine,
+            patch("app.helpers.message_helpers.gaia_knowledge_service") as mock_knowledge,
+            patch(
+                "app.helpers.message_helpers.build_connected_integrations_manifest",
+                new=AsyncMock(return_value=""),
+            ),
+            patch(
+                "app.helpers.message_helpers._get_tracked_todos_section",
+                new=AsyncMock(return_value=""),
+            ),
+            patch(
+                "app.helpers.message_helpers._build_active_todo_banner",
+                new=AsyncMock(return_value=""),
+            ),
+        ):
+            mock_engine.get_core_context = AsyncMock(return_value="")
+            mock_engine.recall = AsyncMock(return_value=memories)
+            mock_knowledge.search_knowledge = AsyncMock(
+                return_value=[knowledge(f"TOP_KNOWLEDGE_{i:02d}" + "#" * 80) for i in range(5)]
+            )
+            result = await build_dynamic_context_messages(user_id="u1", query="espresso")
+
+        assert result.volatile_tail is not None
+        content = result.volatile_tail.content
+        # The header and the most-relevant (first) entries survive the cap.
+        assert "Based on our previous conversations" in content
+        assert MEMORIES_TRUNC_MARKER in content
+        assert "MOST_RELEVANT_00" in content
+        assert "MOST_RELEVANT_04" not in content
+        # GAIA knowledge keeps its head too.
+        assert "About Gaia" in content
+        assert GAIA_KNOWLEDGE_TRUNC_MARKER in content
+        assert "TOP_KNOWLEDGE_00" in content
+        assert "TOP_KNOWLEDGE_04" not in content
