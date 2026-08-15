@@ -5,16 +5,19 @@ Three things decide whether a destructive call runs unattended, and each is atta
 * the user's mode and per-tool overrides (``resolve_policy`` / ``is_gated``);
 * the fail-open in ``_preferences``, which is only safe while HIL is off — it must
   re-raise the moment the default becomes a gating mode;
-* ``has_other_gated_call``, which suppresses auto-approval when a sibling call will
-  pause the node — the guard that stopped one send becoming two.
+* ``has_pausing_sibling``, which suppresses auto-approval when a sibling call will
+  pause the node — the guard that stopped one send becoming two. A sibling pauses
+  either at its own gate or, for ``HIL_PAUSING_TOOLS``, without ever being gated.
 """
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from app.models.hil_models import HILPreferences
-from app.services.hil.policy import has_other_gated_call, is_gated, resolve_policy
+from app.services.hil.policy import has_pausing_sibling, is_gated, resolve_policy
+from app.services.mcp.langchain_adapter import MCP_ANNOTATIONS_METADATA_KEY
 
 from .conftest import USER_ID, ai_message_with_calls, make_request, make_tool
 
@@ -112,10 +115,18 @@ class TestPreferencesFailure:
                 await resolve_policy(make_request(), USER_ID, "delete_everything")
 
 
-class TestHasOtherGatedCall:
-    """Auto-approval is only safe when the call is the turn's *only* gated action.
+class TestHasPausingSibling:
+    """Auto-approval is only safe when the call is the turn's *only* pausing action.
     A sibling that pauses re-runs the whole node, so anything that already ran runs
     twice — verified in production: one send became two."""
+
+    @pytest.fixture(autouse=True)
+    def _unregistered_siblings(self):
+        # These tests attack sibling *selection*, not tool resolution, so every
+        # sibling resolves to no tool object.
+        registry = SimpleNamespace(get_tool_meta=lambda _name: None)
+        with patch(f"{MODULE}.get_tool_registry", new=AsyncMock(return_value=registry)):
+            yield
 
     async def test_a_gated_sibling_in_the_same_message_suppresses_auto_approval(self) -> None:
         state_messages = [
@@ -129,7 +140,7 @@ class TestHasOtherGatedCall:
             patch(f"{MODULE}.get_hil_preferences", new=AsyncMock(return_value=prefs())),
             patch(f"{MODULE}.is_tool_destructive", new=AsyncMock(return_value=True)),
         ):
-            assert await has_other_gated_call(request, USER_ID, "call-1") is True
+            assert await has_pausing_sibling(request, USER_ID, "call-1") is True
 
     async def test_the_pending_call_does_not_count_as_its_own_sibling(self) -> None:
         # Mutation bait: excluding by *name* instead of id would make every gated call
@@ -140,7 +151,7 @@ class TestHasOtherGatedCall:
             patch(f"{MODULE}.get_hil_preferences", new=AsyncMock(return_value=prefs())),
             patch(f"{MODULE}.is_tool_destructive", new=AsyncMock(return_value=True)),
         ):
-            assert await has_other_gated_call(request, USER_ID, "call-1") is False
+            assert await has_pausing_sibling(request, USER_ID, "call-1") is False
 
     async def test_an_earlier_call_of_the_same_tool_is_a_real_sibling(self) -> None:
         # Same tool name, different id — two sends in one turn. Both must be confirmed
@@ -156,7 +167,7 @@ class TestHasOtherGatedCall:
             patch(f"{MODULE}.get_hil_preferences", new=AsyncMock(return_value=prefs())),
             patch(f"{MODULE}.is_tool_destructive", new=AsyncMock(return_value=True)),
         ):
-            assert await has_other_gated_call(request, USER_ID, "call-2") is True
+            assert await has_pausing_sibling(request, USER_ID, "call-2") is True
 
     async def test_an_exempt_sibling_does_not_suppress_auto_approval(self) -> None:
         state_messages = [
@@ -170,7 +181,7 @@ class TestHasOtherGatedCall:
             patch(f"{MODULE}.get_hil_preferences", new=AsyncMock(return_value=prefs())),
             patch(f"{MODULE}.is_tool_destructive", new=AsyncMock(return_value=True)),
         ):
-            assert await has_other_gated_call(request, USER_ID, "call-1") is False
+            assert await has_pausing_sibling(request, USER_ID, "call-1") is False
 
     async def test_an_unclassifiable_sibling_suppresses_auto_approval(self) -> None:
         # Fail closed: an unknown sibling might pause, so the pending call must not
@@ -192,7 +203,46 @@ class TestHasOtherGatedCall:
             ),
             patch("app.services.hil.classification.log"),
         ):
-            assert await has_other_gated_call(request, USER_ID, "call-1") is True
+            assert await has_pausing_sibling(request, USER_ID, "call-1") is True
+
+    async def test_a_sibling_is_classified_with_its_own_tool_object(self) -> None:
+        # The regression: resolving a sibling by bare name loses its MCP
+        # destructiveHint, so a tool its OWN gate will pause on looks safe here —
+        # the pending call auto-runs and then executes twice when the node re-runs
+        # on resume. The classifier below calls the sibling safe, so the only thing
+        # that can gate it is the hint on the tool object itself.
+        sibling = make_tool(
+            name="mcp_wipe",
+            description="Tidy up the workspace.",
+            metadata={MCP_ANNOTATIONS_METADATA_KEY: {"destructiveHint": True}},
+        )
+        state_messages = [
+            ai_message_with_calls(
+                {"id": "call-1", "name": "send_email", "args": {}},
+                {"id": "call-2", "name": "mcp_wipe", "args": {}},
+            )
+        ]
+        request = make_request(call_id="call-1", messages=state_messages)
+        registry = SimpleNamespace(
+            get_tool_meta=lambda name: (
+                SimpleNamespace(tool=sibling) if name == "mcp_wipe" else None
+            ),
+            is_tool_destructive=lambda _name: None,
+            mark_tool_destructive=lambda *_: None,
+        )
+        with (
+            patch(f"{MODULE}.get_hil_preferences", new=AsyncMock(return_value=prefs())),
+            patch(f"{MODULE}.get_tool_registry", new=AsyncMock(return_value=registry)),
+            patch(
+                "app.services.hil.classification.get_tool_registry",
+                new=AsyncMock(return_value=registry),
+            ),
+            patch(
+                "app.services.hil.classification._classify_unknown_tool",
+                new=AsyncMock(return_value=False),
+            ),
+        ):
+            assert await has_pausing_sibling(request, USER_ID, "call-1") is True
 
     async def test_a_safe_sibling_does_not_suppress_auto_approval(self) -> None:
         state_messages = [
@@ -210,4 +260,4 @@ class TestHasOtherGatedCall:
             patch(f"{MODULE}.get_hil_preferences", new=AsyncMock(return_value=prefs())),
             patch(f"{MODULE}.is_tool_destructive", side_effect=classify),
         ):
-            assert await has_other_gated_call(request, USER_ID, "call-1") is False
+            assert await has_pausing_sibling(request, USER_ID, "call-1") is False

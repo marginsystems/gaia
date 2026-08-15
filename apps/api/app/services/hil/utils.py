@@ -11,17 +11,19 @@ assistant's prose must never reach its own gate (see ``intent.py``).
 from dataclasses import dataclass
 import json
 import secrets
-from typing import Any
+from typing import Any, cast
 
 from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.tools import BaseTool
 
 from app.constants.hil import (
+    HIL_APPROVAL_TIMEOUT_SECONDS,
     HIL_JUDGE_MAX_ARGS_CHARS,
     HIL_JUDGE_MAX_PRIOR_ARGS_CHARS,
     HIL_JUDGE_MAX_PRIOR_CALLS,
     HIL_JUDGE_NONCE_BYTES,
 )
+from app.models.agent_models import AgentConfigurable, runtime_configurable
 from app.utils.general_utils import clip_text
 
 
@@ -47,38 +49,41 @@ class PriorCall:
 
 def unpack_tool_call(request: ToolCallRequest) -> GatedCall:
     """The pending call, whether the framework handed it over as a dict or an object."""
-    call = request.tool_call
+    # ToolCallRequest.tool_call is typed ToolCall (a dict), but dataclass fields
+    # aren't runtime-validated — some framework versions/call paths have handed
+    # this over as an object with .name/.id/.args instead. Widen to object so
+    # that branch stays a real, reachable fallback rather than dead code.
+    call = cast(object, request.tool_call)
     if isinstance(call, dict):
         return GatedCall(
             name=call.get("name", ""),
             id=call.get("id", ""),
             args=call.get("args", {}) or {},
         )
-    return GatedCall(name=call.name, id=call.id, args=call.args or {})
+    return GatedCall(
+        name=getattr(call, "name", ""),
+        id=getattr(call, "id", ""),
+        args=getattr(call, "args", None) or {},
+    )
 
 
 def tool_of(request: ToolCallRequest) -> BaseTool | None:
-    return getattr(request, "tool", None)
+    return cast("BaseTool | None", getattr(request, "tool", None))
 
 
 def tool_description(tool: BaseTool | None) -> str:
     return getattr(tool, "description", "") or ""
 
 
-def configurable_of(request: ToolCallRequest) -> dict[str, Any]:
-    """The run's ``configurable``, or an empty dict outside a graph."""
-    runtime = getattr(request, "runtime", None)
-    config = getattr(runtime, "config", {}) or {}
-    if not isinstance(config, dict):
-        return {}
-    configurable = config.get("configurable", {})
-    return configurable if isinstance(configurable, dict) else {}
+def configurable_of(request: ToolCallRequest) -> AgentConfigurable:
+    """The run's ``configurable``, under this module's HIL-facing vocabulary."""
+    return runtime_configurable(request)
 
 
 # --- reading the graph state -----------------------------------------------------------
 
 
-def current_tool_calls(state: Any) -> list[dict[str, Any]]:
+def current_tool_calls(state: object) -> list[dict[str, Any]]:
     """The tool calls of the AI message this node is executing (its last one).
 
     These are the pending call's *siblings* — what else the model asked for in the same
@@ -91,7 +96,7 @@ def current_tool_calls(state: Any) -> list[dict[str, Any]]:
     return []
 
 
-def prior_tool_calls(state: Any, exclude_id: str) -> list[PriorCall]:
+def prior_tool_calls(state: object, exclude_id: str) -> list[PriorCall]:
     """The tool calls this run already made, oldest first — names and args only.
 
     ``AIMessage.content`` (the assistant's prose) is deliberately never read: it is the
@@ -111,12 +116,12 @@ def prior_tool_calls(state: Any, exclude_id: str) -> list[PriorCall]:
     return calls[-HIL_JUDGE_MAX_PRIOR_CALLS:]
 
 
-def _messages_of(state: Any) -> list[Any]:
+def _messages_of(state: object) -> list[Any]:
     messages = _state_get(state, "messages")
     return messages if isinstance(messages, list) else []
 
 
-def _state_get(state: Any, key: str) -> Any:
+def _state_get(state: object, key: str) -> object:
     """Read a key from graph state, which may be a dict or a State model."""
     if isinstance(state, dict):
         return state.get(key)
@@ -139,6 +144,21 @@ def render_prior_calls(calls: list[PriorCall]) -> str:
         for call in calls
     ]
     return "\n".join(lines) or "(none)"
+
+
+def approval_window_label() -> str:
+    """How long the gate waited, in words, for the expiry message to the model.
+
+    The configured window, not a measured elapsed time: the sweep resolves an
+    approval within a tick of ``expires_at``, so the two agree to within a minute
+    out of hours. Threading a real duration through the resume payload would buy
+    nothing the user could notice.
+    """
+    hours, seconds = divmod(HIL_APPROVAL_TIMEOUT_SECONDS, 3600)
+    if hours:
+        return "1 hour" if hours == 1 else f"{hours} hours"
+    minutes = max(1, seconds // 60)
+    return "1 minute" if minutes == 1 else f"{minutes} minutes"
 
 
 def untrusted_fence() -> str:

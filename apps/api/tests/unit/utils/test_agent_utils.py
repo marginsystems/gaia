@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.models.integration_models import Integration
 from app.utils.agent_utils import (
     _lookup_custom_integration_name,
     _resolve_handoff_display_name,
@@ -15,6 +16,17 @@ from app.utils.agent_utils import (
     parse_subagent_id,
     process_custom_event_for_tools,
 )
+
+
+def _integration(integration_id: str, name: str) -> Integration:
+    return Integration(
+        integration_id=integration_id,
+        name=name,
+        description="",
+        category="custom",
+        managed_by="mcp",
+    )
+
 
 # ---------------------------------------------------------------------------
 # parse_subagent_id
@@ -51,15 +63,17 @@ class TestParseSubagentId:
 class TestLookupCustomIntegrationName:
     @pytest.mark.asyncio
     async def test_found(self) -> None:
-        with patch("app.utils.agent_utils.integrations_collection") as mock_coll:
-            mock_coll.find_one = AsyncMock(return_value={"name": "My Custom Tool"})
+        with patch("app.utils.agent_utils.integration_repository") as mock_repo:
+            mock_repo.find_by_id_prefix = AsyncMock(
+                return_value=_integration("custom_id_123", "My Custom Tool")
+            )
             result = await _lookup_custom_integration_name.__wrapped__("custom_id_123")  # type: ignore[attr-defined]
         assert result == "My Custom Tool"
 
     @pytest.mark.asyncio
     async def test_not_found(self) -> None:
-        with patch("app.utils.agent_utils.integrations_collection") as mock_coll:
-            mock_coll.find_one = AsyncMock(return_value=None)
+        with patch("app.utils.agent_utils.integration_repository") as mock_repo:
+            mock_repo.find_by_id_prefix = AsyncMock(return_value=None)
             result = await _lookup_custom_integration_name.__wrapped__("unknown_id")  # type: ignore[attr-defined]
         assert result is None
 
@@ -257,6 +271,83 @@ class TestFormatToolCallEntry:
 
         assert result["data"]["icon_url"] == "https://icon.png"  # type: ignore[index]
         assert result["data"]["integration_name"] == "My Service"  # type: ignore[index]
+
+
+# ---------------------------------------------------------------------------
+# format_tool_call_entry -> _resolve_mcp_icon_name (custom MCP integration
+# icon/name lazy-fill; only reached when integration_id + user_id are set,
+# the tool isn't a core tool, and no icon_url was pre-supplied)
+# ---------------------------------------------------------------------------
+
+
+class TestResolveMcpIconName:
+    @pytest.mark.asyncio
+    async def test_cache_miss_looks_up_db_and_fills_icon_name(self) -> None:
+        tool_call = {"name": "custom_mcp_tool", "args": {}, "id": "tc9"}
+        mock_registry = MagicMock()
+        mock_registry.get_category_of_tool.return_value = None
+        mock_registry.get_all_tools_for_search.return_value = []
+
+        integration = _integration("custom_integration_1", "Custom Service")
+        integration.icon_url = "https://cdn.example.com/icon.png"
+
+        with (
+            patch(
+                "app.utils.agent_utils.get_tool_registry",
+                new_callable=AsyncMock,
+                return_value=mock_registry,
+            ),
+            patch("app.db.redis.get_cache", new_callable=AsyncMock, return_value=None),
+            patch("app.db.redis.set_cache", new_callable=AsyncMock) as mock_set_cache,
+            patch(
+                "app.utils.agent_utils.integration_repository.get",
+                new_callable=AsyncMock,
+                return_value=integration,
+            ) as mock_repo_get,
+        ):
+            result = await format_tool_call_entry(
+                tool_call,  # type: ignore[arg-type]
+                integration_id="custom_integration_1",
+                user_id="user123",
+            )
+
+        assert result is not None
+        assert result["data"]["icon_url"] == "https://cdn.example.com/icon.png"
+        assert result["data"]["integration_name"] == "Custom Service"
+        mock_repo_get.assert_awaited_once_with("custom_integration_1")
+        mock_set_cache.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_cache_hit_skips_db_lookup(self) -> None:
+        tool_call = {"name": "custom_mcp_tool", "args": {}, "id": "tc10"}
+        mock_registry = MagicMock()
+        mock_registry.get_category_of_tool.return_value = None
+        mock_registry.get_all_tools_for_search.return_value = []
+
+        cached = {"icon_url": "cached.png", "integration_name": "Cached"}
+
+        with (
+            patch(
+                "app.utils.agent_utils.get_tool_registry",
+                new_callable=AsyncMock,
+                return_value=mock_registry,
+            ),
+            patch("app.db.redis.get_cache", new_callable=AsyncMock, return_value=cached),
+            patch(
+                "app.utils.agent_utils.integration_repository.get",
+                new_callable=AsyncMock,
+            ) as mock_repo_get,
+        ):
+            result = await format_tool_call_entry(
+                tool_call,  # type: ignore[arg-type]
+                integration_id="custom_integration_2",
+                user_id="user123",
+            )
+
+        assert result is not None
+        assert result["data"]["icon_url"] == "cached.png"
+        assert result["data"]["integration_name"] == "Cached"
+        mock_repo_get.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

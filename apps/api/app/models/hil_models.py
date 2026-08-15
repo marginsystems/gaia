@@ -1,18 +1,52 @@
 """HIL preference + custom-tool classification documents."""
 
 from datetime import UTC, datetime
-from typing import Any, Literal
+from enum import StrEnum
+from typing import Any, Literal, TypedDict
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
-HILApprovalStatus = Literal[
-    "pending", "approved", "denied", "timeout", "abandoned", "auto_approved"
-]
+from app.agents.core.background.executor_queue import ExecutorRunItem
+from app.db.repositories.base import MongoDocument
+
+
+class HILApprovalStatus(StrEnum):
+    """Where one approval stands. ``StrEnum`` because these values are already written
+    to Mongo and streamed to the client as plain strings — the enum names them without
+    changing a single stored document.
+
+    ``AUTO_APPROVED`` means *decided without asking*, and nothing more. It does not mean
+    the call ran: approvals are settled in their own graph node, and every tool — auto
+    or not — is executed afterwards by the tool node.
+    """
+
+    PENDING = "pending"
+    APPROVED = "approved"
+    DENIED = "denied"
+    TIMEOUT = "timeout"
+    ABANDONED = "abandoned"
+    AUTO_APPROVED = "auto_approved"
+
+    @property
+    def settled(self) -> bool:
+        """Whether the decision is final. Every status but ``PENDING`` is."""
+        return self is not HILApprovalStatus.PENDING
+
 
 # The three global approval modes. Launch switch: the default stays
 # ``always_allow`` (HIL off — nothing gated) until we flip it post-launch.
 HILMode = Literal["always_allow", "always_ask", "auto"]
 HIL_DEFAULT_MODE: HILMode = "always_allow"
+
+
+class DeclinedCallRecord(TypedDict):
+    """What ``bridge.remember_declined_call`` stores in Redis for one declined call.
+
+    Written and read by that one module, so it needs no runtime validation — the
+    TypedDict is the shape contract both sides are checked against.
+    """
+
+    feedback: str | None
 
 
 class HILPreferences(BaseModel):
@@ -27,7 +61,7 @@ class HILPreferences(BaseModel):
     tool_overrides: dict[str, bool] = Field(default_factory=dict)
 
 
-class HILToolRiskRecord(BaseModel):
+class HILToolRiskRecord(MongoDocument):
     """Cached LLM classification for one CUSTOM-integration tool (Mongo
     ``hil_tool_risk``), for durability across restarts/processes.
 
@@ -42,7 +76,7 @@ class HILToolRiskRecord(BaseModel):
     classified_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
-class HILApprovalRecord(BaseModel):
+class HILApprovalRecord(MongoDocument):
     """Durable record of one approval request (Mongo ``hil_approvals``).
 
     The decision source of truth and audit trail: who asked to run what, the
@@ -60,7 +94,7 @@ class HILApprovalRecord(BaseModel):
     args: dict[str, Any] = Field(default_factory=dict)
     summary: str = ""
     integration_name: str | None = None
-    status: HILApprovalStatus = "pending"
+    status: HILApprovalStatus = HILApprovalStatus.PENDING
     scope: str = "once"
     feedback: str | None = None
     # Why auto mode ran this without asking (the intent judge's own words). Empty for
@@ -89,3 +123,34 @@ class HILApprovalRecord(BaseModel):
     # the *executor*): a batch decision wakes the executor once, then each parked
     # subagent is collected individually across join rounds.
     subagent_collected_at: datetime | None = None
+
+
+class HILApprovalUpdate(BaseModel):
+    """Partial ``$set`` update for an approval record (repository write model).
+
+    Covers the post-creation stamps only — the decision transition itself goes
+    through ``HilApprovalRepository.mark_decided`` because it is conditional on
+    ``status == "pending"``, which a plain ``$set`` model cannot express.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Typed on the write side only. set_resume_item is the sole writer and takes
+    # an ExecutorRunItem, so every write is controlled. HILApprovalRecord keeps
+    # `dict[str, Any]` on the read side deliberately — narrowing a persisted
+    # field would start rejecting rows written before this type existed.
+    resume_item: ExecutorRunItem | None = None
+    resumed_at: datetime | None = None
+    subagent_thread_id: str | None = None
+    subagent_agent_name: str | None = None
+    subagent_collected_at: datetime | None = None
+
+
+class HILToolRiskUpdate(BaseModel):
+    """Partial update for a tool-risk record (repository write model)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    is_destructive: bool | None = None
+    rationale: str | None = None
+    classified_at: datetime | None = None

@@ -21,11 +21,11 @@ import hashlib
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, Field
 
-from app.agents.llm.client import ainvoke_structured
+from app.agents.llm.client import SILENT_LLM_CONFIG, ainvoke_structured
 from app.agents.tools.core.registry import ToolRegistry, get_tool_registry
-from app.constants.hil import HIL_EXEMPT_TOOLS
+from app.constants.hil import HIL_EXEMPT_TOOLS, HIL_LLM_TIMEOUT_SECONDS
 from app.constants.log_tags import LogTag
-from app.db.mongodb.collections import hil_tool_risk_collection
+from app.db.repositories.hil import hil_tool_risk_repository
 from app.models.hil_models import HILToolRiskRecord
 from app.services.hil.prompts import TOOL_CLASSIFY_PROMPT
 from app.services.mcp.langchain_adapter import MCP_ANNOTATIONS_METADATA_KEY
@@ -64,7 +64,12 @@ async def is_tool_destructive(
     except Exception as e:
         # Fail closed: every failure mode (registry/LLM/Mongo down, unknown tool)
         # must gate rather than let a possibly-destructive call run unattended.
-        log.warning(f"{LogTag.HIL} Failed to classify {tool_name!r}, failing closed: {e}")
+        log.warning(
+            f"{LogTag.HIL} Failed to classify, failing closed",
+            tool_name=tool_name,
+            error=str(e),
+            error_type=type(e).__name__,
+        )
         return True
 
 
@@ -100,17 +105,23 @@ async def _classify_unknown_tool(registry: ToolRegistry, tool_name: str, descrip
 
 async def _cached_classification(tool_name: str, description_hash: str) -> bool | None:
     """A prior classification for this exact tool+description, or ``None``."""
-    record = await hil_tool_risk_collection.find_one(
-        {"tool_name": tool_name, "description_hash": description_hash}
-    )
-    return bool(record["is_destructive"]) if record else None
+    record = await hil_tool_risk_repository.find_classification(tool_name, description_hash)
+    return record.is_destructive if record else None
 
 
 async def _classify_with_llm(tool_name: str, description: str) -> _ClassifyResult:
+    """Classify a TOOL, not a request — so this call deliberately carries no
+    user attribution. The verdict is cached per tool+description (DB + registry)
+    and shared by every user, so billing its COGS to whichever user happened to
+    trigger the first classification would be arbitrary. The unattributed-spend
+    warning from ``ainvoke_structured`` is expected here, and rare: this runs
+    once per tool, not per call."""
     return await ainvoke_structured(
         _ClassifyResult,
         TOOL_CLASSIFY_PROMPT.format(name=tool_name, description=description or "(none provided)"),
         label="hil_tool_classification",
+        timeout=HIL_LLM_TIMEOUT_SECONDS,
+        config=SILENT_LLM_CONFIG,
     )
 
 
@@ -125,11 +136,7 @@ async def _persist_classification(
         is_destructive=result.is_destructive,
         rationale=result.rationale,
     )
-    await hil_tool_risk_collection.update_one(
-        {"tool_name": tool_name, "description_hash": description_hash},
-        {"$set": record.model_dump()},
-        upsert=True,
-    )
+    await hil_tool_risk_repository.upsert_classification(record)
 
 
 def _description_hash(description: str) -> str:

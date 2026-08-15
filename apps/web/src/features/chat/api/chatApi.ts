@@ -2,18 +2,28 @@ import {
   type EventSourceMessage,
   fetchEventSource,
 } from "@microsoft/fetch-event-source";
-import type { ApprovalDecisionPayload } from "@shared/chat";
+import type {
+  ApprovalDecisionPayload,
+  BatchApprovalDecisionPayload,
+  BatchApprovalDecisionResponse,
+} from "@shared/chat";
 
 import type { DesktopToolResult } from "@shared/desktop-tools";
 import { apiService } from "@/lib/api/service";
 import { desktopClientHeaders } from "@/lib/electron/api";
 import { streamLog, streamLogError } from "@/lib/streamLogger";
 import { getBrowserTimezone } from "@/lib/timezone";
+import { toast } from "@/lib/toast";
 import type { SelectedCalendarEventData } from "@/stores/calendarEventSelectionStore";
 import { useComposerStore } from "@/stores/composerStore";
 import type { MessageType } from "@/types/features/convoTypes";
+import type { ArtifactData } from "@/types/features/toolDataTypes";
 import type { WorkflowData } from "@/types/features/workflowTypes";
 import type { FileData } from "@/types/shared/fileTypes";
+import {
+  getErrorMessage,
+  handleRateLimitError,
+} from "@/utils/interceptorUtils";
 
 /** Thrown when the backend rejects a send whose turn_id was already claimed —
  *  the original request is (or was) processing; the retry must not re-run. */
@@ -24,8 +34,19 @@ export class DuplicateTurnError extends Error {
   }
 }
 
+/** Thrown when a send is rejected by a usage wall (429). The rate-limit
+ *  upsell toast is shown at throw time, so downstream failure handling must
+ *  not add a generic error toast on top. */
+export class RateLimitError extends Error {
+  constructor(message?: string) {
+    super(message || "Usage limit reached");
+    this.name = "RateLimitError";
+  }
+}
+
 const HTTP_CONFLICT = 409;
 const HTTP_GONE = 410;
+const HTTP_TOO_MANY_REQUESTS = 429;
 
 export interface ChatStreamRequest {
   inputText: string;
@@ -38,7 +59,9 @@ export interface ChatStreamRequest {
   onMessage: (
     event: EventSourceMessage,
   ) => undefined | string | Promise<undefined | string>;
-  onClose: () => void;
+  /** `sawDone` is false when the connection ended without `[DONE]` — a
+   *  truncated turn, not a finished one. */
+  onClose: (sawDone: boolean) => void;
   onError: (err: Error) => void;
   controller: AbortController;
   fileData: FileData[];
@@ -131,6 +154,7 @@ export interface SyncedConversation {
   createdAt: string;
   updatedAt?: string;
   messages: MessageType[];
+  artifacts?: ArtifactData[];
   /** Stream id of the conversation's in-flight turn, null when idle — the
    *  re-attach discovery for reloads, carried on the sync response so opening
    *  a conversation costs a single request. */
@@ -166,9 +190,15 @@ export const chatApi = {
   },
 
   // File upload
-  uploadFile: async (file: File): Promise<FileUploadResponse> => {
+  uploadFile: async (
+    file: File,
+    conversationId?: string,
+  ): Promise<FileUploadResponse> => {
     const formData = new FormData();
     formData.append("file", file);
+    if (conversationId) {
+      formData.append("conversation_id", conversationId);
+    }
 
     // No errorMessage override: let the backend detail surface (e.g. the 413
     // "File size exceeds the N MB limit." or 415 unsupported-type message)
@@ -341,6 +371,16 @@ export const chatApi = {
           if (response.status === HTTP_CONFLICT) {
             throw new DuplicateTurnError();
           }
+          // Usage wall (message count or cost budget exhausted): render the
+          // rate-limit upsell UI here — the axios interceptor never sees this
+          // request — and throw typed so failure handling skips its generic toast.
+          if (response.status === HTTP_TOO_MANY_REQUESTS) {
+            const data: unknown = await response.json().catch(() => undefined);
+            if (!handleRateLimitError(data)) {
+              toast.error("Too many requests. Please try again later.");
+            }
+            throw new RateLimitError(getErrorMessage(data));
+          }
           if (
             !response.ok ||
             !response.headers.get("content-type")?.includes("text/event-stream")
@@ -373,7 +413,7 @@ export const chatApi = {
 
           if (event.data === "[DONE]") {
             doneReceived = true;
-            onClose();
+            onClose(true);
             return;
           }
 
@@ -399,7 +439,7 @@ export const chatApi = {
           // Only call onClose if [DONE] didn't already trigger it.
           // Connection drops without [DONE] (e.g. network failure) still need cleanup.
           if (!doneReceived) {
-            onClose();
+            onClose(false);
           }
         },
         onerror: (err) => {
@@ -422,7 +462,7 @@ export const chatApi = {
   subscribeToExecutorStream: async (
     streamId: string,
     onMessage: (event: EventSourceMessage) => void,
-    onClose: () => void,
+    onClose: (sawDone: boolean) => void,
     onError: (err: Error) => void,
     signal: AbortSignal,
     lastEventId?: string,
@@ -445,7 +485,7 @@ export const chatApi = {
         onmessage(event) {
           if (event.data === "[DONE]") {
             doneReceived = true;
-            onClose();
+            onClose(true);
             return;
           }
           onMessage(event);
@@ -453,7 +493,7 @@ export const chatApi = {
         onclose() {
           streamLog("sse", "connection-closed");
           if (!doneReceived) {
-            onClose();
+            onClose(false);
           }
         },
         onerror(err) {
@@ -496,5 +536,20 @@ export const chatApi = {
       if (status === HTTP_GONE) return;
       throw error;
     }
+  },
+
+  /**
+   * Decide several pending approvals in one submission (the batch review's
+   * "Approve all"/"Decline all"). Per-approval outcomes come back in the
+   * response — an already-resolved item never fails the rest.
+   */
+  postApprovalBatchDecision: async (
+    payload: BatchApprovalDecisionPayload,
+  ): Promise<BatchApprovalDecisionResponse> => {
+    return apiService.post<BatchApprovalDecisionResponse>(
+      "/approvals/batch-decision",
+      payload,
+      { silent: true },
+    );
   },
 };

@@ -6,9 +6,10 @@ the tool registry (``app/agents/tools/core/registry.py``), the single source of 
 for every tool in the app.
 """
 
-from typing import Literal
+from typing import Final, Literal
 
-from app.constants.general import FINISH_TASK_NAME
+from app.constants.cache import EXECUTOR_BUSY_TTL
+from app.constants.general import FINISH_TASK_NAME, WAIT_FOR_SUBAGENTS_NAME
 
 # The launch switch is ``HIL_DEFAULT_MODE`` in app/models/hil_models.py (the
 # default mode is a HILPreferences field default, so it lives with the model).
@@ -43,6 +44,15 @@ HIL_JUDGE_NONCE_BYTES = 6
 # the authorizing words live in the earlier turn that said what "it" is.
 HIL_JUDGE_MIN_QUOTE_WORDS = 3
 
+# Wall-clock bound on every HIL LLM call (tool classification, the intent judge, the
+# conversational resolver). ainvoke_structured/ainvoke_llm set no timeout of their own,
+# and these three sit on user-blocking paths the tool-execution timeout does not cover —
+# the gate deliberately runs OUTSIDE it. Unbounded, a hung provider holds the executor's
+# busy lock behind a spinner that never resolves. Bounds the total, retries included;
+# each caller already treats a raised error as its safe fallback (gate closed, judge
+# asks, resolver leaves pending).
+HIL_LLM_TIMEOUT_SECONDS = 30
+
 # --- resume ---------------------------------------------------------------------------
 #
 # The only statuses a ``Command(resume=...)`` payload may carry. Anything else is treated
@@ -50,22 +60,59 @@ HIL_JUDGE_MIN_QUOTE_WORDS = 3
 # is absent by design: resolution.py maps it to a deny before sending.
 HIL_RESUMABLE_STATUSES: frozenset[str] = frozenset({"approved", "denied", "timeout"})
 
+# Every status that means "decided, so the run it paused must be re-dispatched" —
+# the sweep's crashed-resume pass matches on these. All four terminal decisions
+# belong here, "timeout" included: it is dispatched by the sweep's own expiry pass,
+# which can fail (a lost resume-slot claim, a transient prepare) exactly like a
+# button decision can, and nothing else would ever retry it. "auto_approved" is
+# absent by design — it never paused, so it has no run to resume.
+HIL_UNRESUMED_SWEEP_STATUSES: tuple[str, ...] = ("approved", "denied", "timeout", "abandoned")
+
 # --- approval card summary -------------------------------------------------------------
 #
 # How much of a call's arguments the deterministic one-line summary shows.
 HIL_SUMMARY_MAX_ARGS = 2
 HIL_SUMMARY_MAX_ARG_CHARS = 60
 
+# --- conversational classifier context -------------------------------------------------
+#
+# The classifier that reads a chat reply to a pending approval gets richer context than
+# the card summary: recent turns + the full (bounded) args. The TOTAL budget per action
+# is the real ceiling; the per-value clip only stops one pathological arg (base64 blob,
+# pasted file) from eating the whole budget. This runs on every chat message's critical
+# path for HIL-on users, so the total budget is the governing knob.
+HIL_CLASSIFIER_MAX_ARG_CHARS = 4000  # per-value clip — a full typical email/message body fits
+HIL_CLASSIFIER_MAX_DETAIL_CHARS = 8000  # total budget for one action's rendered detail
+HIL_CLASSIFIER_MAX_ARGS = 8  # include non-scalar args too, as compact JSON
+HIL_CLASSIFIER_HISTORY_TURNS = 4  # recent {role, content} turns of context
+
 # Marks a synthetic ToolMessage the gate produced (rather than a real tool result).
 HIL_STATUS_KWARG = "hil_status"
-HILToolMessageStatus = Literal["denied", "timeout", "error"]
+HILToolMessageStatus = Literal["denied", "timeout", "error", "already_ran"]
 
 # How long an approval may sit unanswered before the sweep resolves it as a
 # timeout. Nothing waits in-process for this — the paused run is checkpointed.
-# Must stay well under the executor busy-lock TTL (30 min): expiring the
-# approval is what releases the paused run's claim before the lock can lapse
-# under a still-pending record.
-HIL_APPROVAL_TIMEOUT_SECONDS = 900
+#
+# Set by how long a human plausibly takes to answer a push notification (in a
+# meeting, commuting, asleep), NOT by any infrastructure limit: the busy lock is
+# re-armed to outlive this window (see HIL_PAUSED_LOCK_TTL_SECONDS), so the two
+# are no longer coupled. The upper bound is staleness, not plumbing — HIL gates
+# irreversible, third-party-visible actions, and approving one a day late acts on
+# a world that has moved on. Same-day keeps the action coherent with its context.
+HIL_APPROVAL_TIMEOUT_SECONDS = 6 * 60 * 60
+
+# TTL the executor busy lock is re-armed to when a run parks on an approval.
+#
+# A paused run keeps its conversation's lock (its thread has pending work, so no
+# other run may touch it) but cannot stop the TTL lapsing — and that TTL started
+# when the run BEGAN, not when it paused. If it lapses under a still-pending
+# approval, the next call_executor wins the lock, starts a fresh run on the same
+# executor thread, and LangGraph discards the pending interrupt: the user's card
+# is orphaned and their decision resumes nothing.
+#
+# The approval window plus the normal crash margin, so the sweep still has its
+# usual headroom to expire the approval and re-dispatch the run afterwards.
+HIL_PAUSED_LOCK_TTL_SECONDS = HIL_APPROVAL_TIMEOUT_SECONDS + EXECUTOR_BUSY_TTL
 
 # A decided record with no resumed_at stamp older than this is a crashed
 # resume dispatch; the sweep re-dispatches it from the record's resume_item.
@@ -80,7 +127,7 @@ LANGGRAPH_INTERRUPT_KEY = "__interrupt__"
 # subagent thread's checkpoint for a parked interrupt ONLY when this is set — a
 # parked subagent can only exist on a resume replay, so fresh runs (the ~100%
 # case) skip that per-handoff Postgres read entirely.
-HIL_RESUME_CONFIG_KEY = "hil_resume_replay"
+HIL_RESUME_CONFIG_KEY: Final = "hil_resume_replay"
 
 # How long a declined call is remembered so a retrying agent is auto-denied
 # without re-prompting. Keyed by stream_id (unique per turn), so this only
@@ -115,14 +162,25 @@ HIL_EXEMPT_TOOLS: frozenset[str] = frozenset(
     {
         "retrieve_tools",
         "call_executor",
+        "cancel_executor",
         "handoff",
         "spawn_subagent",
+        WAIT_FOR_SUBAGENTS_NAME,
         FINISH_TASK_NAME,
         "plan_tasks",
         "update_tasks",
         "add_memory",
         "search_memory",
     }
+)
+
+# The exempt tools that can nonetheless PAUSE the run: ``handoff`` and
+# ``spawn_subagent`` bubble up their child graph's gate interrupt,
+# ``wait_for_subagents`` interrupts for the parked-approval batch. A gated sibling of
+# one of these must never auto-run: the pause re-runs the whole tool node, so anything
+# that already executed would execute a second time (see ``policy.has_pausing_sibling``).
+HIL_PAUSING_TOOLS: frozenset[str] = frozenset(
+    {"handoff", "spawn_subagent", WAIT_FOR_SUBAGENTS_NAME}
 )
 
 # tool_data entry name for the approval card (mirrored in @gaia/shared/chat).

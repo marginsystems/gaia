@@ -17,12 +17,9 @@ interface NewChatLayoutProps {
     inputRef: React.RefObject<HTMLTextAreaElement | null>;
     scrollToBottom: () => void;
     fileUploadRef: React.RefObject<{
-      openFileUploadModal: () => void;
-      handleDroppedFiles: (files: File[]) => void;
+      attachFiles: (files: File[]) => Promise<void>;
     } | null>;
     appendToInputRef: React.RefObject<((text: string) => void) | null>;
-    droppedFiles: File[];
-    onDroppedFilesProcessed: () => void;
     hasMessages: boolean;
     voiceModeActive: () => void;
   };
@@ -61,6 +58,7 @@ export const NewChatLayout: React.FC<NewChatLayoutProps> = ({
             setShowUseCases={setShowUseCases}
             showDescriptionAsTooltip={true}
             hideUserWorkflows={false}
+            columns={3}
           />
         )}
       </div>

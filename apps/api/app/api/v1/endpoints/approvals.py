@@ -5,9 +5,12 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.api.v1.dependencies.oauth_dependencies import get_current_user
+from app.models.user_models import AuthenticatedUser
 from app.schemas.hil_schemas import (
     ApprovalDecisionRequest,
     ApprovalDecisionResponse,
+    BatchApprovalDecisionRequest,
+    BatchApprovalDecisionResponse,
     HILPreferencesResponse,
     SetToolOverrideRequest,
     UpdateHILPreferencesRequest,
@@ -17,7 +20,7 @@ from app.services.hil.preferences import (
     set_tool_override,
     update_hil_preferences,
 )
-from app.services.hil.resolution import resolve_approval
+from app.services.hil.resolution import resolve_approval, resolve_approvals_batch
 from shared.py.wide_events import log
 
 router = APIRouter(prefix="/approvals", tags=["approvals"])
@@ -27,7 +30,7 @@ router = APIRouter(prefix="/approvals", tags=["approvals"])
 async def post_approval_decision(
     approval_id: str,
     payload: ApprovalDecisionRequest,
-    user: Annotated[dict, Depends(get_current_user)],
+    user: Annotated[AuthenticatedUser, Depends(get_current_user)],
 ) -> ApprovalDecisionResponse:
     """Apply a button decision and resume the paused run.
 
@@ -50,9 +53,35 @@ async def post_approval_decision(
     return ApprovalDecisionResponse(success=True)
 
 
+@router.post("/batch-decision")
+async def post_batch_decision(
+    payload: BatchApprovalDecisionRequest,
+    user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+) -> BatchApprovalDecisionResponse:
+    """Decide several pending approvals in one submission (the batch review).
+
+    Per-item outcomes: one already-decided or expired approval never fails the
+    rest. Only the first resolvable decision dispatches the paused executor; the
+    join round it wakes collects the remaining decisions durably.
+    """
+    user_id = user.get("user_id")
+    if not user_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="user_id is required")
+    log.set(
+        user={"id": user_id},
+        hil={"operation": "batch_decision", "count": len(payload.decisions)},
+    )
+    outcomes = await resolve_approvals_batch(
+        user_id,
+        [(item.approval_id, item.decision, item.feedback) for item in payload.decisions],
+    )
+    log.set(hil={"resolved": sum(1 for o in outcomes if o.resolved)})
+    return BatchApprovalDecisionResponse(outcomes=outcomes)
+
+
 @router.get("/preferences")
 async def get_preferences(
-    user: Annotated[dict, Depends(get_current_user)],
+    user: Annotated[AuthenticatedUser, Depends(get_current_user)],
 ) -> HILPreferencesResponse:
     """Return the current user's HIL approval preferences."""
     log.set(user={"id": user["user_id"]}, hil={"operation": "get_preferences"})
@@ -63,7 +92,7 @@ async def get_preferences(
 @router.put("/preferences")
 async def put_preferences(
     payload: UpdateHILPreferencesRequest,
-    user: Annotated[dict, Depends(get_current_user)],
+    user: Annotated[AuthenticatedUser, Depends(get_current_user)],
 ) -> HILPreferencesResponse:
     """Apply a partial update to the current user's HIL preferences."""
     log.set(user={"id": user["user_id"]}, hil={"operation": "update_preferences"})
@@ -79,7 +108,7 @@ async def put_preferences(
 async def set_tool_approval(
     tool_name: str,
     payload: SetToolOverrideRequest,
-    user: Annotated[dict, Depends(get_current_user)],
+    user: Annotated[AuthenticatedUser, Depends(get_current_user)],
 ) -> HILPreferencesResponse:
     """Set (``ask`` true/false) or clear (``ask`` null) one tool's approval override."""
     log.set(

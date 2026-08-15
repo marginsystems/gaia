@@ -103,16 +103,40 @@ TOOL_CLASSIFY_PROMPT = (
 
 # --- what a blocked call tells the agent -----------------------------------------------
 
+# A decline ENDS the run, and the executor's final text is delivered to the user as a
+# completed result (comms re-voices it). So anything phrased as a question or a half-done
+# "let me redo it now" becomes an open loop the user cannot close, and reads as either
+# confusion or a false success. The template forces a CLOSED report instead. Feedback is
+# carried as context for the NEXT turn, not acted on now: with no channel to receive a
+# reply, "send it to Alice instead" is an instruction for later, not a thing to chase
+# this turn. (An earlier version said "follow that / ask them what they would like
+# instead", which made the executor emit a question that comms then narrated as garbage.)
 DENIED_TEMPLATE = (
     "The user declined to run `{tool}`. The action was NOT performed.{feedback} "
-    "Adjust your approach based on this, or ask the user what they'd like "
-    "instead. Do not retry the same call unchanged."
+    "This ends the run. Do not retry the same call, and do not use another tool to produce "
+    "the same effect — a decline is not an obstacle to route around. Give a final report, "
+    "not a question: state plainly that the action did not happen, include anything you did "
+    "complete or prepare, and if they said what they wanted changed, note it as the open "
+    "item for next time. Do not ask the user for more input or pose a follow-up question — "
+    "this run cannot receive a reply, so a question would just hang unanswered."
 )
 
+# An expiry is not a dead end: the run has usually done real work before reaching the
+# gated call, and reporting none of it wastes the turn. So this nudges toward surfacing
+# that work — but it must draw the line the user's trust depends on. Preparing the
+# REVERSIBLE version (leave a draft) is help; producing the same irreversible effect
+# through another tool is routing around the gate. The second one is still gated, so it
+# does not slip through unnoticed — it either burns another full approval window on one
+# intent, or rides a misclassified tool straight past the gate. Neither is worth it, and
+# "it found another way to do what I didn't approve" is the one story that kills trust in
+# the whole feature.
 TIMEOUT_TEMPLATE = (
-    "The approval request for `{tool}` expired without a response. The action "
-    "was NOT performed. Tell the user you were waiting for their approval and "
-    "that they can ask again when ready."
+    "The approval request for `{tool}` expired — the user did not respond within {waited}. "
+    "The action was NOT performed. Do not retry it unchanged, and do not use another tool "
+    "to produce the same effect — this needs the user's approval, not a workaround. Report "
+    "whatever you did complete or prepare; preparing a reversible version (leaving a draft "
+    "rather than sending) is fine. Say how long you waited, what is left, and that it only "
+    "needs their go-ahead."
 )
 
 # A gate that cannot determine whether a call is safe must not run it — but the refusal
@@ -122,6 +146,17 @@ GATE_ERROR_TEMPLATE = (
     "The approval system could not verify `{tool}` due to an internal error. The "
     "action was NOT performed and the user was NOT asked. Tell the user a system "
     "error prevented the action and they can retry."
+)
+
+# A node replay reached a call that auto mode already RAN in an earlier pass of the same
+# node (a sibling paused, so LangGraph re-ran the whole node). Re-running it would repeat
+# an irreversible action, so it is refused — but this is the one refusal that must NOT
+# read as "did not happen": the action did happen, and a model told otherwise would simply
+# do it again through another route.
+ALREADY_RAN_TEMPLATE = (
+    "`{tool}` already ran earlier in this turn and was not run a second time. The action "
+    "WAS performed — treat it as done and carry on from there. Do not call it again, and "
+    "do not use another tool to repeat it."
 )
 
 # A gated call reached a run that cannot pause for approval (a background subagent,

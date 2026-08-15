@@ -1,10 +1,15 @@
-"""The HIL approval gate: every tool call passes through here before it runs.
+"""The HIL approval gate: it decides whether a tool call may run, and never runs one.
 
-One canonical ``gate_tool_call`` wraps every tool execution. Both of DynamicToolNode's
-execution paths use it via thin adapters — the middleware class in
-``app/agents/middleware/hil_approval.py`` and the composed ToolNode wrapper in
-``dynamic_tool_node.py``. Living in the service layer keeps it importable from the
-override package without a middleware↔override cycle.
+One entry point, ``decide_tool_call``: the caller asks, and runs the tool only if the
+answer is "yes". Every ``return await handler(request)`` this module used to contain is
+gone, so there is exactly one place in the system a tool can run from.
+
+A call the user has not answered pauses here. Its siblings are unaffected: each tool call
+is its own node task (``create_agent`` fans them out with ``Send``), and LangGraph
+persists the writes of the tasks that COMPLETED in an interrupting step, so they are not
+re-run on resume. That only holds while the run's checkpoint actually gets written —
+see the drain note in ``subagent_runner``, where breaking out of the stream early under
+``durability="exit"`` used to throw it away and re-run the completed siblings.
 
 The gate orchestrates; it does not decide or render. Each step is somebody else's job:
 
@@ -14,18 +19,17 @@ The gate orchestrates; it does not decide or render. Each step is somebody else'
     publish card + record   bridge.py      (what the user sees, what we keep)
     speak to the model      prompts.py     (what a blocked call is told)
 
-The pause is LangGraph's native ``interrupt()``: the run checkpoints to Postgres and
-exits, so an approval survives a restart or deploy. ``resolve_approval`` re-dispatches
-the thread with ``Command(resume=...)`` when the decision lands.
-
-Two invariants hold this together:
+Three invariants hold this together:
 
 * ``interrupt()`` raises ``GraphInterrupt``. It is control flow, never an error — it must
   never be caught here, nor by the wrappers above (see the ``GraphBubbleUp`` guards in
   ``executor.py`` / ``dynamic_tool_node.py``).
-* On resume the node re-runs from the top, so every statement *before* ``interrupt()``
-  executes twice. All of it must be idempotent, and the real tool must only ever run
-  *after* the decision comes back.
+* **A decision is a record**, never a resume payload. ``resolve_approval`` writes it to
+  Mongo; the ``Command(resume=...)`` that follows is only a wake-up, and its value is
+  deliberately ignored. That is what lets one decision wake a run with several approvals
+  outstanding without anything being lost or double-applied.
+* Everything before a pause runs again on the replay, so all of it is idempotent: every
+  pass re-reads the record instead of remembering what it did last time.
 """
 
 from collections.abc import Awaitable, Callable
@@ -40,23 +44,23 @@ from langgraph.types import Command, interrupt
 from app.agents.tools.core.registry import get_tool_registry
 from app.constants.hil import (
     HIL_EXEMPT_TOOLS,
-    HIL_RESUMABLE_STATUSES,
     HIL_STATUS_KWARG,
     HILToolMessageStatus,
 )
 from app.constants.log_tags import LogTag
+from app.models.hil_models import HILApprovalRecord, HILApprovalStatus
 from app.services.hil.approvals_store import approval_id_for, get_approval
 from app.services.hil.bridge import (
     ApprovalOutcome,
     build_summary,
-    publish_approval_outcome,
     publish_approval_request,
     publish_auto_approval,
+    publish_decision,
     recall_declined_call,
     remember_declined_call,
 )
 from app.services.hil.intent import IntentDecision, judge_intent
-from app.services.hil.policy import GatingPolicy, has_other_gated_call, resolve_policy
+from app.services.hil.policy import GatingPolicy, has_pausing_sibling, resolve_policy
 from app.services.hil.preferences import set_tool_override
 from app.services.hil.prompts import (
     DENIED_TEMPLATE,
@@ -66,6 +70,7 @@ from app.services.hil.prompts import (
 )
 from app.services.hil.utils import (
     GatedCall,
+    approval_window_label,
     configurable_of,
     prior_tool_calls,
     tool_description,
@@ -92,35 +97,86 @@ class GateContext:
     pausable: bool
 
 
-async def gate_tool_call(request: ToolCallRequest, handler: Handler) -> ToolMessage | Command[Any]:
-    """Run ``handler`` unless HIL must first get the user's approval."""
+@dataclass(frozen=True)
+class _Pending:
+    """A call whose card is up and whose decision has not landed yet."""
+
+    approval_id: str
+    tool_name: str
+    summary: str
+    integration_name: str | None
+
+
+async def decide_tool_call(request: ToolCallRequest) -> ToolMessage | None:
+    """HIL's verdict for one call. ``None`` clears it to run.
+
+    A ToolMessage IS the call's whole result — it was denied, timed out, or the gate
+    itself failed, and nothing will execute. The gate decides and never executes: the
+    caller runs the tool, so there is exactly one place a tool can run from.
+
+    Pauses here when the user has not answered yet. The run checkpoints and EXITS on
+    that ``interrupt()``; on resume the node replays from the top and this same call
+    finds its decision on the record.
+    """
+    verdict = await _verdict(request)
+    if not isinstance(verdict, _Pending):
+        return verdict
+
+    interrupt(
+        {
+            "type": "hil_approval",
+            "approval_id": verdict.approval_id,
+            "tool_name": verdict.tool_name,
+            "summary": verdict.summary,
+            "integration_name": verdict.integration_name,
+        }
+    )
+    # Reached only on the replay, with the decision now durable on the record. Deciding
+    # again (rather than trusting the resume value) is what lets ONE decision wake a run
+    # holding several outstanding approvals without any of them being misapplied.
+    settled = await _verdict(request)
+    if isinstance(settled, _Pending):
+        log.error(
+            f"{LogTag.HIL} resumed with no decision on its record",
+            approval_id=settled.approval_id,
+            tool_name=settled.tool_name,
+        )
+        return _unpausable_denial_message(unpack_tool_call(request))
+    return settled
+
+
+async def _verdict(request: ToolCallRequest) -> ToolMessage | _Pending | None:
+    """Where one call stands with HIL: cleared (``None``), blocked, or awaiting a user."""
     call = unpack_tool_call(request)
     if call.name in HIL_EXEMPT_TOOLS:
-        return await handler(request)
+        return None
 
     context = read_gate_context(request)
     if context is None:
-        return await handler(request)
+        return None
 
-    # Scoped to the gate's own decision I/O — never wraps ``handler``, so a tool's own
-    # failure still surfaces as a tool error rather than a spurious denial.
     try:
         policy = await resolve_policy(request, context.user_id, call.name)
     except GraphBubbleUp:
         raise
-    except Exception as e:  # noqa: BLE001 — an approval gate must fail closed
-        log.error(f"{LogTag.HIL} Gate check failed for {call.name}; denying: {e}")
+    except Exception as e:  # an approval gate must fail closed
+        log.error(
+            f"{LogTag.HIL} Gate check failed for ; denying",
+            name=call.name,
+            error=str(e),
+            error_type=type(e).__name__,
+        )
         return _gate_error_message(call)
 
     if policy == "allow":
-        return await handler(request)
+        return None
     if not context.pausable:
         # The call is gated and HIL is on, but this run (background subagent, workflow,
         # scheduled task) has no live client to approve it. Fail closed: refuse rather
         # than run it unapproved or stall on an interrupt nothing can resume.
-        log.info(f"{LogTag.HIL} Denying gated {call.name}: run cannot pause for approval")
+        log.info(f"{LogTag.HIL} Denying gated : run cannot pause for approval", name=call.name)
         return _unpausable_denial_message(call)
-    return await _gate(request, handler, context, policy, call)
+    return await _decide(request, context, policy, call)
 
 
 def read_gate_context(request: ToolCallRequest) -> GateContext | None:
@@ -148,106 +204,104 @@ def read_gate_context(request: ToolCallRequest) -> GateContext | None:
     return GateContext(stream_id, user_id, conversation_id, turns, pausable)
 
 
-async def _gate(
+async def _decide(
     request: ToolCallRequest,
-    handler: Handler,
     context: GateContext,
     policy: GatingPolicy,
     call: GatedCall,
-) -> ToolMessage | Command[Any]:
-    """Surface the call, then run it or pause for the user.
+) -> ToolMessage | _Pending | None:
+    """Surface the call and read where its decision stands.
 
-    Three outcomes: already declined this turn (refuse), auto-approved (receipt, then
-    run), or paused (card, then ``interrupt()`` — resuming below only once decided).
+    Idempotent by construction, because every pass re-reads the record rather than
+    remembering anything: a replay re-publishes no card and re-runs no intent judge.
     """
     approval_id = approval_id_for(context.conversation_id, call.id)
-    tool_call = {"id": call.id, "name": call.name, "args": call.args}
-    decision: IntentDecision | None = None
 
     try:
-        # The user already declined this exact call this turn. Re-asking is the loop
+        # This call's OWN decision comes first. The record is keyed by tool_call_id, so
+        # it is specific to this call in a way the decline memory (keyed by name+args)
+        # cannot be — and reading it second would let a decline shadow the very decision
+        # the user just gave, leaving its card unsettled.
+        record = await get_approval(approval_id)
+        if record is not None and record.status.settled:
+            return await _apply(record, context, call)
+
+        # A RETRY of something the user already declined this turn. Re-asking is the loop
         # we want to kill (the executor never learns its subagent was declined, so it
         # retries) — auto-deny with their original feedback instead.
         declined = await recall_declined_call(context.stream_id, call.name, call.args)
         if declined is not None:
-            log.info(f"{LogTag.HIL} auto-denying {call.name}: declined earlier this turn")
+            log.info(f"{LogTag.HIL} auto-denying : declined earlier this turn", name=call.name)
             return _refusal_message(call, declined)
 
         integration_name = await _integration_name_for(call.name)
         summary = build_summary(call.name, call.args, integration_name)
 
+        decision: IntentDecision | None = None
         if policy == "auto":
-            decision = await _judge(request, context, call, approval_id, summary)
+            decision = await _judge(request, context, call, record, summary)
 
         if decision is not None and decision.aligned:
-            # The receipt is published BEFORE the handler runs: if the tool then fails,
-            # the user still sees that GAIA decided to act, and why.
+            log.info(
+                f"{LogTag.HIL} auto-approved",
+                call_name=call.name,
+                reason=decision.reason,
+            )
+            # The receipt says GAIA decided to act, and why. It is not a claim that the
+            # action happened — the tool node runs it afterwards, like any other call.
             await publish_auto_approval(
                 approval_id=approval_id,
                 stream_id=context.stream_id,
                 user_id=context.user_id,
                 conversation_id=context.conversation_id,
-                tool_call=tool_call,
+                tool_call=call,
                 summary=summary,
                 integration_name=integration_name,
                 reason=decision.reason,
             )
-        else:
-            # Idempotent: a resume replay re-enters here, finds the record already
-            # present, and re-publishes nothing.
-            await publish_approval_request(
-                approval_id=approval_id,
-                stream_id=context.stream_id,
-                user_id=context.user_id,
-                conversation_id=context.conversation_id,
-                tool_call=tool_call,
-                summary=summary,
-                integration_name=integration_name,
-            )
+            return None
+
+        await publish_approval_request(
+            approval_id=approval_id,
+            stream_id=context.stream_id,
+            user_id=context.user_id,
+            conversation_id=context.conversation_id,
+            tool_call=call,
+            summary=summary,
+            integration_name=integration_name,
+        )
+        return _Pending(approval_id, call.name, summary, integration_name)
     except GraphBubbleUp:
         raise
-    except Exception as e:  # noqa: BLE001 — an approval gate must fail closed
-        log.error(f"{LogTag.HIL} Could not publish approval for {call.name}; denying: {e}")
+    except Exception as e:  # an approval gate must fail closed
+        log.error(
+            f"{LogTag.HIL} Could not publish approval for ; denying",
+            name=call.name,
+            error=str(e),
+            error_type=type(e).__name__,
+        )
         return _gate_error_message(call)
 
-    # Outside the fail-closed try, so a tool's own failure surfaces as a tool error
-    # rather than a spurious gate denial.
-    if decision is not None and decision.aligned:
-        log.info(f"{LogTag.HIL} auto-approved {call.name}: {decision.reason}")
-        return await handler(request)
 
-    # The run checkpoints and EXITS here. Everything below executes only once a decision
-    # resumes the thread — never in this process invocation.
-    outcome = _outcome_from_resume(
-        interrupt(
-            {
-                "type": "hil_approval",
-                "approval_id": approval_id,
-                "tool_name": call.name,
-                "summary": summary,
-                "integration_name": integration_name,
-                "args_preview": call.args,
-            }
-        )
-    )
-    log.info(f"{LogTag.HIL} HIL decision for {call.name}: {outcome.status}")
-    await publish_approval_outcome(
-        stream_id=context.stream_id,
-        approval_id=approval_id,
-        tool_call=tool_call,
-        summary=summary,
-        integration_name=integration_name,
-        outcome=outcome,
-    )
+async def _apply(
+    record: HILApprovalRecord, context: GateContext, call: GatedCall
+) -> ToolMessage | None:
+    """Turn a settled record into the call's fate: ``None`` runs it, a message blocks it.
 
-    if outcome.status == "approved":
+    The record is the decision — never the resume payload, which is only a wake-up.
+    """
+    outcome = _outcome_from_record(record)
+    await publish_decision(
+        record, outcome.status, stream_id=context.stream_id, feedback=outcome.feedback
+    )
+    if outcome.status == HILApprovalStatus.APPROVED:
         if outcome.scope == "always_tool":
             await set_tool_override(context.user_id, call.name, False)
-        return await handler(request)
+        return None
 
     # Remember an explicit decline so a retry of the same call this turn is auto-denied
     # without prompting again. Timeouts are not remembered — the user may just be away.
-    if outcome.status == "denied":
+    if outcome.status == HILApprovalStatus.DENIED:
         await remember_declined_call(context.stream_id, call.name, call.args, outcome.feedback)
     return _refusal_message(call, outcome)
 
@@ -256,7 +310,7 @@ async def _judge(
     request: ToolCallRequest,
     context: GateContext,
     call: GatedCall,
-    approval_id: str,
+    record: HILApprovalRecord | None,
     summary: str,
 ) -> IntentDecision | None:
     """Ask the intent judge whether the user's request authorizes this call.
@@ -264,19 +318,19 @@ async def _judge(
     ``None`` means "don't auto-approve, don't spend a judge call", for the two cases where
     auto-approval is off the table before the question is even worth asking:
 
-    * **A record already exists** — a prior run published a card for this call, so this is
-      a resume replay (the node re-runs from the top, and the judge is a non-deterministic
-      LLM call). Fall through to the pause, so the resume value lands on the ``interrupt()``
-      that is expecting it.
-    * **A sibling call will pause** — running now would double-execute on resume; see
-      ``policy.has_other_gated_call``.
+    * **A record already exists** — a card is already up for this call, so the user has
+      been asked and the answer is theirs to give. Re-judging would also re-run a
+      non-deterministic LLM call on every replay of this node.
+    * **A sibling call will pause** — this node will replay, and the judge is the one
+      thing in it that is not idempotent; see ``policy.has_pausing_sibling``.
     """
-    if await get_approval(approval_id) is not None:
+    if record is not None:
         return None
-    if await has_other_gated_call(request, context.user_id, call.id):
-        log.info(f"{LogTag.HIL} not auto-approving {call.name}: another gated call this turn")
+    if await has_pausing_sibling(request, context.user_id, call.id):
+        log.info(f"{LogTag.HIL} not auto-approving : a sibling call may pause", name=call.name)
         return None
     return await judge_intent(
+        user_id=context.user_id,
         user_messages=context.user_messages,
         tool_name=call.name,
         description=tool_description(tool_of(request)),
@@ -287,20 +341,20 @@ async def _judge(
     )
 
 
-def _outcome_from_resume(raw: Any) -> ApprovalOutcome:
-    """Interpret the value handed back by ``Command(resume=...)``.
+def _outcome_from_record(record: HILApprovalRecord) -> ApprovalOutcome:
+    """The decision as the record holds it — the one durable copy.
 
-    ``resolution.py`` sends the already-resolved status; anything unrecognised is a denial
-    — an approval must never be inferred from a malformed payload.
+    ``AUTO_APPROVED`` reads as a plain approval: it means the user was not asked, not
+    that anything happened. ``ABANDONED`` reads as a denial — the user moved on, so the
+    agent must not act.
     """
-    if not isinstance(raw, dict) or raw.get("status") not in HIL_RESUMABLE_STATUSES:
-        log.warning(f"{LogTag.HIL} Malformed HIL resume payload; denying")
-        return ApprovalOutcome(status="denied", feedback=None)
-    return ApprovalOutcome(
-        status=raw["status"],
-        feedback=raw.get("feedback"),
-        scope=str(raw.get("scope", "once")),
-    )
+    if record.status is HILApprovalStatus.AUTO_APPROVED:
+        status = HILApprovalStatus.APPROVED
+    elif record.status is HILApprovalStatus.ABANDONED:
+        status = HILApprovalStatus.DENIED
+    else:
+        status = record.status
+    return ApprovalOutcome(status=status, feedback=record.feedback, scope=record.scope)
 
 
 # --- what a blocked call tells the model (text lives in prompts.py) ---------------------
@@ -308,10 +362,13 @@ def _outcome_from_resume(raw: Any) -> ApprovalOutcome:
 
 def _refusal_message(call: GatedCall, outcome: ApprovalOutcome) -> ToolMessage:
     """Tell the model a denied or timed-out call did not run, and why."""
-    template = TIMEOUT_TEMPLATE if outcome.status == "timeout" else DENIED_TEMPLATE
+    timed_out = outcome.status is HILApprovalStatus.TIMEOUT
+    template = TIMEOUT_TEMPLATE if timed_out else DENIED_TEMPLATE
     feedback = f" The user said: {outcome.feedback!r}." if outcome.feedback else ""
-    status: HILToolMessageStatus = "timeout" if outcome.status == "timeout" else "denied"
-    return _tool_message(call, template.format(tool=call.name, feedback=feedback), status)
+    status: HILToolMessageStatus = "timeout" if timed_out else "denied"
+    # Each template uses only the fields it needs; format ignores the rest.
+    content = template.format(tool=call.name, feedback=feedback, waited=approval_window_label())
+    return _tool_message(call, content, status)
 
 
 def _gate_error_message(call: GatedCall) -> ToolMessage:

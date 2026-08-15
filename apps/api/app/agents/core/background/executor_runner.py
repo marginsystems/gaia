@@ -16,13 +16,13 @@ The executor:busy Redis key prevents concurrent executor spawns per
 conversation. TTL of 30 minutes is a safety net — released explicitly.
 """
 
-import asyncio
 from typing import Any, NamedTuple
 
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 from langsmith import traceable
 
+from app.agents.core.background.bg_results import has_bg_subagent_results
 from app.agents.core.background.comms_narrator import record_executor_cancellation
 from app.agents.core.background.executor_capture import (
     build_returned_to_frontend_note,
@@ -32,6 +32,8 @@ from app.agents.core.background.executor_queue import (
     LockState,
     PreparedQueuedTask,
     build_run_item,
+    enqueue_collection_run,
+    extend_lock_if_owned,
     get_lock_state,
     pop_next_queued_run,
     reclaim_stranded_task,
@@ -51,23 +53,29 @@ from app.constants.executor import (
     MESSAGE_ID_KEY,
     VOICE_TTS_KEY,
 )
-from app.constants.hil import HIL_RESUME_CONFIG_KEY
+from app.constants.hil import HIL_PAUSED_LOCK_TTL_SECONDS, HIL_RESUME_CONFIG_KEY
 from app.constants.log_tags import LogTag
 from app.core.stream_manager import StreamManager
-from app.services.hil.approvals_store import set_resume_item
+from app.models.agent_models import AgentConfigurable
+from app.services.hil.approvals_store import (
+    list_parked_subagents_for_conversation,
+    set_resume_item,
+)
 from app.services.hil.resume_slot import release_resume_dispatch
 from app.utils.agent_utils import format_sse_data
-from shared.py.wide_events import log
+from app.utils.background_tasks import spawn_background_task
+from shared.py.wide_events import get_trace_id, log, wide_task
 
-# Prevent GC of background tasks spawned from the queue
-_queued_executor_tasks: set[asyncio.Task] = set()
+#: Task name for a queued executor run. Tests drain by this name to wait out
+#: exactly the runs a turn handed off, not every background task in the process.
+QUEUED_EXECUTOR_TASK_NAME = "queued-executor-run"
 
 
 @traceable(name="executor_background", run_type="chain")
 async def run_executor_background(
     run: ExecutorRun,
     task: str,
-    configurable: dict[str, Any],
+    configurable: AgentConfigurable,
     resume: Command | None = None,
 ) -> None:
     """Run (or resume) the executor agent in background and hand its result to delivery.
@@ -87,35 +95,50 @@ async def run_executor_background(
     Inherits `langfuse_trace_id` from the parent's `configurable` so this run's
     LLM/tool spans land on the same Langfuse trace as comms.
     """
-    result_text = ""
-    result_type = "final"
+    # This task outlives the spawning request/turn (queued, resumed and
+    # post-timeout runs), so it needs its own wide-event boundary or every
+    # log.set() in the run (LLM accounting included) is silently discarded.
+    # get_trace_id() reads the spawner's trace_id from the task's copied
+    # context, correlating this event with the request that dispatched it.
+    async with wide_task(
+        "executor_run",
+        trace_id=get_trace_id() or None,
+        conversation_id=run.conversation_id,
+        stream_id=run.stream_id,
+        task_id=run.task_id,
+    ):
+        result_text = ""
+        result_type = "final"
 
-    try:
-        result = await _execute_executor(task, configurable, run.stream_id, resume)
-        result_text, result_type = result.text, result.type
-        if result.paused_on and not await _record_pause(run, task, configurable, result.paused_on):
-            # The pause is checkpointed but we could not record how to restart it, so no
-            # decision can ever resume this thread. Finalizing it as paused would hold the
-            # conversation's busy lock for its full TTL waiting for a resume that cannot
-            # come. Fail the run instead: the lock is released, queued work drains, and the
-            # sweep closes the orphaned approval.
-            result_text, result_type = EXECUTOR_APPROVAL_LOST_MESSAGE, "error"
-        log.info(
-            f"{LogTag.AGENT} Background executor {result_type}",
-            task_id=run.task_id,
-            stream_id=run.stream_id,
-        )
-    finally:
-        await _finalize_executor_run(run, task, result_text, result_type)
-        if resume is not None:
-            # This run held the conversation's resume slot (claimed at dispatch).
-            # Freeing it AFTER finalize means the next decision can dispatch only
-            # once this run's pause/completion bookkeeping is fully written.
-            await release_resume_dispatch(run.conversation_id)
+        try:
+            result = await _execute_executor(task, configurable, run.stream_id, resume)
+            result_text, result_type = result.text, result.type
+            if result.paused_on and not await _record_pause(
+                run, task, configurable, result.paused_on
+            ):
+                # The pause is checkpointed but we could not record how to restart it, so no
+                # decision can ever resume this thread. Finalizing it as paused would hold the
+                # conversation's busy lock for its full TTL waiting for a resume that cannot
+                # come. Fail the run instead: the lock is released, queued work drains, and the
+                # sweep closes the orphaned approval.
+                result_text, result_type = EXECUTOR_APPROVAL_LOST_MESSAGE, "error"
+            log.info(
+                f"{LogTag.AGENT} Background executor finished",
+                result_type=result_type,
+                task_id=run.task_id,
+                stream_id=run.stream_id,
+            )
+        finally:
+            await _finalize_executor_run(run, task, result_text, result_type)
+            if resume is not None:
+                # This run held the conversation's resume slot (claimed at dispatch).
+                # Freeing it AFTER finalize means the next decision can dispatch only
+                # once this run's pause/completion bookkeeping is fully written.
+                await release_resume_dispatch(run.conversation_id)
 
 
 async def _record_pause(
-    run: ExecutorRun, task: str, configurable: dict[str, Any], approval_ids: tuple[str, ...]
+    run: ExecutorRun, task: str, configurable: AgentConfigurable, approval_ids: tuple[str, ...]
 ) -> bool:
     """Attach this run's re-dispatch context to every approval it paused on.
 
@@ -136,7 +159,7 @@ async def _record_pause(
         for approval_id in approval_ids:
             await set_resume_item(approval_id, item)
         return True
-    except Exception as e:  # noqa: BLE001 — a lost pause must fail the run, not the process
+    except Exception as e:  # a lost pause must fail the run, not the process
         log.error(
             f"{LogTag.HIL} Could not record resume context; failing the paused run",
             approval_ids=list(approval_ids),
@@ -170,7 +193,7 @@ def _paused_approval_ids(payload: dict[str, Any]) -> tuple[str, ...]:
 
 async def _execute_executor(
     task: str,
-    configurable: dict[str, Any],
+    configurable: AgentConfigurable,
     stream_id: str,
     resume: Command | None = None,
 ) -> _ExecutorResult:
@@ -254,7 +277,7 @@ async def _finalize_executor_run(
             run, task, result_text, result_type, was_cancelled, returned_note
         )
         await _close_queued_stream(run, was_cancelled)
-    except Exception as e:  # noqa: BLE001 — never let delivery failure strand the queue
+    except Exception as e:  # never let delivery failure strand the queue
         log.error(
             f"{LogTag.AGENT} Executor finalize delivery/close failed",
             stream_id=run.stream_id,
@@ -262,9 +285,43 @@ async def _finalize_executor_run(
             error=str(e),
         )
 
+    # A terminal run that leaves landed-but-uncollected subagent work (a parked
+    # approval, or results the model never joined on) queues a collection turn
+    # NOW, so the very hand-off below pops and runs it. Without this, a card
+    # parked mid-turn has no live collector until some later landing wakes one —
+    # and decisions on it would be refused in the meantime.
+    await _queue_collection_if_uncollected(run, task)
+
     prepared = await _hand_off_queue(run)
     if prepared is not None:
         _spawn_queued_run(run, prepared)
+
+
+async def _queue_collection_if_uncollected(run: ExecutorRun, task: str) -> None:
+    """Best-effort wake at turn end; the marker dedups against landing-time wakes."""
+    del task
+    if run.workflow_id is not None:
+        return  # headless: the gate denied destructive work; nothing parked to collect
+    try:
+        uncollected = await has_bg_subagent_results(run.conversation_id) or bool(
+            await list_parked_subagents_for_conversation(run.conversation_id)
+        )
+        if uncollected:
+            await enqueue_collection_run(
+                run.conversation_id,
+                {
+                    "user_id": run.user.get("user_id", ""),
+                    "email": run.user.get("email", ""),
+                    "user_name": run.user.get("name", ""),
+                    "user_timezone": run.user.get("timezone"),
+                },
+            )
+    except Exception as e:  # a failed wake must not strand the queue handoff
+        log.error(
+            f"{LogTag.AGENT} Post-run collection check failed",
+            conversation_id=run.conversation_id,
+            error=str(e),
+        )
 
 
 async def _finalize_paused_run(run: ExecutorRun) -> None:
@@ -276,9 +333,26 @@ async def _finalize_paused_run(run: ExecutorRun) -> None:
     thread and that run's normal finalize drains the queue. Redis outlives the
     process, so the lock survives a restart exactly as the checkpoint does.
 
+    Holding the lock is not enough on its own: its TTL has been counting down
+    since this run started, and a user has hours to answer. Re-arm it to cover the
+    approval window, or it lapses mid-pause and the next run takes the thread and
+    discards the interrupt.
+
     The SSE consumer is still signalled: the turn's stream must close so the user
     sees the approval card instead of a spinner that never resolves.
     """
+    if not await extend_lock_if_owned(
+        run.conversation_id, run.stream_id, run.task_id, HIL_PAUSED_LOCK_TTL_SECONDS
+    ):
+        # Someone else owns the conversation (or Redis is down), so this pause is
+        # already at risk of being trampled. Nothing to do but say so loudly.
+        log.warning(
+            f"{LogTag.HIL} Could not extend busy lock for paused run; the approval "
+            "may be orphaned if the lock lapses",
+            task_id=run.task_id,
+            conversation_id=run.conversation_id,
+            stream_id=run.stream_id,
+        )
     signal_executor_done(run.stream_id)
     await _close_queued_stream(run, was_cancelled=False)
     log.info(
@@ -400,15 +474,14 @@ async def _hand_off_queue(run: ExecutorRun) -> PreparedQueuedTask | None:
 
 def _spawn_queued_run(run: ExecutorRun, prepared: PreparedQueuedTask) -> None:
     """Spawn the next queued run as a GC-tracked background task."""
-    bg_task = asyncio.create_task(
+    spawn_background_task(
         run_executor_background(
             run=prepared.run,
             task=prepared.task,
             configurable=prepared.configurable,
-        )
+        ),
+        name=QUEUED_EXECUTOR_TASK_NAME,
     )
-    _queued_executor_tasks.add(bg_task)
-    bg_task.add_done_callback(_queued_executor_tasks.discard)
 
     log.info(
         f"{LogTag.AGENT} Queued executor task spawned",
