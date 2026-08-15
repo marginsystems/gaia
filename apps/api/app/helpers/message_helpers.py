@@ -230,26 +230,43 @@ async def _get_core_memory_parts(user_id: str) -> tuple[str, str]:
     if not core_context:
         return "", ""
 
-    volatile_parts: list[str] = []
+    # The recent-activity journal is appended LAST in the production document
+    # order (see memory/context.py _DOC_SECTIONS + recent activity), so it MUST
+    # be split out before the agenda: splitting on the agenda marker first
+    # consumed the whole tail (journal included), leaving this branch dead. The
+    # journal then rode inside the agenda string, was capped by AGENDA_CAP_CHARS,
+    # and the agenda's head commitments were silently dropped while the marker
+    # claimed they were kept. When the journal is the ONLY section there is no
+    # "\n\n" separator to split on, so the heading-at-start is matched too.
+    activity_marker = f"\n\n{_RECENT_ACTIVITY_HEADING}"
+    activity_part = ""
+    if core_context.startswith(_RECENT_ACTIVITY_HEADING):
+        activity = core_context[len(_RECENT_ACTIVITY_HEADING) :]
+        core_context = ""
+        activity_part = (
+            f"{_RECENT_ACTIVITY_HEADING}"
+            f"{_cap_section(activity, RECENT_ACTIVITY_CAP_CHARS, RECENT_ACTIVITY_TRUNC_MARKER)}"
+        )
+    elif activity_marker in core_context:
+        stable, activity = core_context.split(activity_marker, 1)
+        core_context = stable
+        activity_part = (
+            f"{_RECENT_ACTIVITY_HEADING}"
+            f"{_cap_section(activity, RECENT_ACTIVITY_CAP_CHARS, RECENT_ACTIVITY_TRUNC_MARKER)}"
+        )
     # The agenda document churns every turn (reminders fire, deadlines move,
     # owed items resolve) — measured as a per-turn byte-divergence inside the
-    # cached prefix; it belongs in the volatile tail.
+    # cached prefix; it belongs in the volatile tail. Capped separately so its
+    # own truncation marker is accurate.
     agenda_marker = f"\n\n{_AGENDA_HEADING}"
+    agenda_part = ""
     if agenda_marker in core_context:
         stable, agenda = core_context.split(agenda_marker, 1)
         core_context = stable
-        # Cap the agenda document so the volatile tail stays bounded. The
-        # static heading stays outside the cap (readable even when the body
-        # is truncated); the marker is byte-stable across turns.
-        volatile_parts.append(
+        agenda_part = (
             f"{_AGENDA_HEADING}{_cap_section(agenda, AGENDA_CAP_CHARS, AGENDA_TRUNC_MARKER)}"
         )
-    # The recent-activity journal grows/churns every turn (new entries land).
-    activity_marker = f"\n\n{_RECENT_ACTIVITY_HEADING}"
-    if activity_marker in core_context:
-        stable, activity = core_context.split(activity_marker, 1)
-        core_context = stable
-        volatile_parts.append(f"{_RECENT_ACTIVITY_HEADING}{activity}")
+    volatile_parts: list[str] = [part for part in (agenda_part, activity_part) if part]
 
     stable_core = f"{_CORE_MEMORY_HEADING}:\n{core_context}" if core_context else ""
     return stable_core, "\n\n".join(volatile_parts)
@@ -626,13 +643,12 @@ async def build_dynamic_context_messages(
         if core_memory_section:
             variable_parts.append(core_memory_section)
         if recent_activity:
-            variable_parts.append(
-                _cap_section(
-                    recent_activity.lstrip("\n"),
-                    RECENT_ACTIVITY_CAP_CHARS,
-                    RECENT_ACTIVITY_TRUNC_MARKER,
-                )
-            )
+            # The core's volatile tail (agenda + recent-activity journal) is
+            # already capped per-section inside _get_core_memory_parts.
+            # Re-capping it here would collapse both sections into one shared
+            # 300-char budget and drop the agenda entirely whenever the
+            # journal is long.
+            variable_parts.append(recent_activity.lstrip("\n"))
         if memories_section:
             variable_parts.append(
                 _cap_section(
@@ -677,15 +693,22 @@ async def build_dynamic_context_messages(
 
         stable_content = "\n".join(user_stable_parts)
         # The FIRST variable part is the byte-stable core memory documents
-        # (appended above as ``core_memory_section``); EVERYTHING after it
-        # churns turn-to-turn (recent activity, per-query recall, GAIA
-        # knowledge, skills, todos, banners) and must live in the volatile
-        # tail — after the time message — where its churn never shifts the
-        # cached prefix. The memory_recall slot keeps ONLY the stable core.
+        # (appended above as ``core_memory_section``) — but ONLY when the user
+        # has core documents. Without them the first part is the churning
+        # recent-activity journal, which must NOT sit in the byte-stable
+        # memory_recall slot: it would invalidate the cached prefix every turn
+        # (Gemini's leading-block layout) and land between the conversation
+        # and the clock on the tail layout. Everything else churns turn-to-turn
+        # (recent activity, per-query recall, GAIA knowledge, skills, todos,
+        # banners) and must live in the volatile tail — after the time message
+        # — where its churn never shifts the cached prefix. The memory_recall
+        # slot keeps ONLY the stable core.
         core_stable_parts: list[str] = []
         volatile_parts: list[str] = []
         for i, part in enumerate(variable_parts):
-            (core_stable_parts if i == 0 else volatile_parts).append(part)
+            (core_stable_parts if (i == 0 and core_memory_section) else volatile_parts).append(
+                part
+            )
         recall_content = "\n\n".join(core_stable_parts)
         volatile_content = "\n\n".join(volatile_parts)
         # Cache note: the volatile tail is rebuilt every turn and every

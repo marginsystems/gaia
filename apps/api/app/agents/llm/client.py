@@ -49,6 +49,7 @@ from app.constants.llm import (
     SIM_STUB_MODEL_NAME,
     STICKY_FLIP_RETRY_MIN_HIT,
     STICKY_FLIP_RETRY_MIN_INPUT,
+    STICKY_FLIP_REPLAY_TIMEOUT_SECONDS,
     UNKNOWN_MODEL_NAME,
     VISION_MODEL_NAME,
 )
@@ -641,6 +642,11 @@ async def ainvoke_llm(
     (``TimeoutError`` is in ``LLM_FALLBACK_EXCEPTIONS``) and starting a second,
     unbounded attempt — which is exactly the stall this exists to prevent.
 
+    The one deliberate exception is the sticky-flip re-send (see below): it is
+    optional recovery — the first invocation already produced a valid answer — so
+    it runs outside this deadline with its own bounded budget rather than
+    consuming the remaining one and failing a turn that already succeeded.
+
     The return stays ``Any``, deliberately (Type Safety item 14). The obvious fix —
     ``primary: Runnable[LanguageModelInput, _ResultT] -> _ResultT`` — was tried and
     measured, and it does not hold at either end:
@@ -673,27 +679,6 @@ async def ainvoke_llm(
                 result = await with_llm_retry(primary, max_attempts=max_attempts).ainvoke(
                     messages, config=_with_usage_handler(config, usage_handler)
                 )
-                # OpenRouter's sticky routing expires after ~5 minutes and the
-                # next request lands on a cold provider (a known OpenRouter
-                # behavior) — the conversation's chain reads static-only or
-                # nothing. The first attempt just WROTE the chain onto that
-                # provider, so one immediate re-send hits it (~90%). Cheap: the
-                # re-send is almost fully cached and only fires on the flipped
-                # turns.
-                usage = getattr(result, "usage_metadata", None) or {}
-                details = usage.get("input_token_details") or {}
-                cached = details.get("cache_read") or 0
-                prompt = usage.get("input_tokens") or 0
-                if (
-                    prompt >= STICKY_FLIP_RETRY_MIN_INPUT
-                    and cached < prompt * STICKY_FLIP_RETRY_MIN_HIT
-                ):
-                    discarded = result
-                    result = await with_llm_retry(primary, max_attempts=1).ainvoke(
-                        messages, config=_with_usage_handler(config, usage_handler)
-                    )
-                    await _meter_discarded_replay(discarded, config, label, usage_handler)
-                return result
             except LLM_FALLBACK_EXCEPTIONS as primary_error:
                 # Sticky: once we fall back, later calls in this run must use the
                 # fallback directly — alternating the request's model field per
@@ -707,6 +692,47 @@ async def ainvoke_llm(
                         session_id=(config or {}).get("configurable", {}).get("session_id"),
                     ).ainvoke(messages, config=_with_usage_handler(config, usage_handler))
                 )
+
+        # Sticky-flip replay, deliberately OUTSIDE the shared deadline: the
+        # re-send is optional recovery, not a second required call, so it must
+        # not consume the budget that bounds the primary + fallback. A slow
+        # cold call followed by a re-send must not turn a successful turn into
+        # a TimeoutError (the fallback would inherit the expired deadline and
+        # fail the turn). It gets its own bounded budget instead.
+        #
+        # OpenRouter's sticky routing expires after ~5 minutes and the next
+        # request lands on a cold provider (a known OpenRouter behavior) — the
+        # conversation's chain reads static-only or nothing. The first attempt
+        # just WROTE the chain onto that provider, so one immediate re-send
+        # hits it (~90%). Cheap: the re-send is almost fully cached. It fires
+        # on the flipped turns AND the small-conversation steady-state band
+        # (see STICKY_FLIP_RETRY_MIN_HIT in constants/llm.py — the re-send's
+        # ~99%-cached second read still raises the turn's aggregate hit).
+        usage = getattr(result, "usage_metadata", None) or {}
+        details = usage.get("input_token_details") or {}
+        cached = details.get("cache_read") or 0
+        prompt = usage.get("input_tokens") or 0
+        if (
+            prompt >= STICKY_FLIP_RETRY_MIN_INPUT
+            and cached < prompt * STICKY_FLIP_RETRY_MIN_HIT
+        ):
+            discarded = result
+            try:
+                result = await asyncio.wait_for(
+                    with_llm_retry(primary, max_attempts=1).ainvoke(
+                        messages, config=_with_usage_handler(config, usage_handler)
+                    ),
+                    timeout=STICKY_FLIP_REPLAY_TIMEOUT_SECONDS,
+                )
+            except LLM_FALLBACK_EXCEPTIONS:
+                # The re-send is optional recovery; the first invocation is a
+                # valid answer, so keep it instead of cascading into the
+                # fallback.
+                result = discarded
+            # The provider billed both invocations; meter the discarded one
+            # whether or not the re-send succeeded (see _meter_discarded_replay).
+            await _meter_discarded_replay(discarded, config, label, usage_handler)
+        return result
     finally:
         # ``finally``: a failed call still burned the tokens of every attempt the
         # retry and fallback made, and that spend is just as real.

@@ -3,13 +3,12 @@
 Live A/B measured on the production lane (OpenRouter → `deepseek/deepseek-v4-flash-0731`,
 DeepSeek's automatic prefix cache). Two complementary measurements:
 
-1. **Harness** (`apps/api/scripts/measure_llm_cache.py`): real message shapes
-   through the real `manage_system_prompts_node` against the real provider,
-   back-to-back per-turn calls (what the layout alone is worth).
-2. **End-to-end** (`apps/api/scripts/drive_big_conversation.py`): the real
-   `/api/v1/chat-stream` endpoint — full comms → executor graph, real history
-   growth, 45-turn conversations, ~2.7M input tokens per run (what production
-   gets).
+1. **Harness**: real message shapes through the real `manage_system_prompts_node`
+   against the real provider, back-to-back per-turn calls (what the layout alone
+   is worth).
+2. **End-to-end**: the real `/api/v1/chat-stream` endpoint — full comms →
+   executor graph, real history growth, 45-turn conversations, ~2.7M input
+   tokens per run (what production gets).
 
 ## The layouts
 

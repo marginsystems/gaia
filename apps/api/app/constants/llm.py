@@ -127,6 +127,14 @@ LLM_RETRY_MAX_ATTEMPTS = 3
 STICKY_FLIP_RETRY_MIN_HIT = 0.92
 STICKY_FLIP_RETRY_MIN_INPUT = 8_000
 
+# Bounded budget for the sticky-flip re-send. The re-send is OPTIONAL recovery
+# (the first invocation already produced a valid answer), so it runs OUTSIDE
+# the shared ainvoke_llm deadline instead of consuming its remaining budget —
+# a cold call that already burned most of the 300s ceiling must not blow the
+# rest on the re-send and turn a successful turn into a TimeoutError. Sized so
+# a warm re-send has plenty of room while a genuinely slow one cannot hang.
+STICKY_FLIP_REPLAY_TIMEOUT_SECONDS = 60
+
 # Total wall-clock ceiling for one ainvoke_llm call — retries, backoff sleeps and the
 # fallback attempt included. A backstop against a provider that accepts the connection
 # and then never answers, which no retry can rescue because nothing ever raises.

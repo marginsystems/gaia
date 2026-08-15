@@ -34,6 +34,15 @@ class FollowUpActions(BaseModel):
     )
 
 
+# Bounded follow-up context: the one-shot needs the recent exchange, not
+# megabytes. A giant executor result (up to the 64k output cap) previously
+# flowed verbatim into the follow-up request — measured: a 65k-token follow-up
+# after a maxed-out executor turn, ~2% cache hit. Capping the context keeps
+# the suggestion call small (and its shared prefix meaningful). The NEWEST
+# exchange is what follow-ups react to, so the cap keeps the tail.
+_FOLLOW_UP_CONTEXT_MAX_CHARS = 6_000
+
+
 async def generate_follow_up_actions(
     context_text: str,
     user_id: str | None,
@@ -45,6 +54,14 @@ async def generate_follow_up_actions(
     result message so suggestions are produced consistently in both paths.
     Returns an empty list on any failure (never raises).
     """
+    # Cap the context HERE, at the single choke point both callers pass
+    # through. The node path (follow_up_actions_node) already bounds its input
+    # to the last few messages, but the executor-final path feeds the raw
+    # response (up to the 64k output cap) verbatim — without this it sends a
+    # ~65k-token follow-up at ~2% cache hit, the exact regression the cap was
+    # written for.
+    if len(context_text) > _FOLLOW_UP_CONTEXT_MAX_CHARS:
+        context_text = context_text[-_FOLLOW_UP_CONTEXT_MAX_CHARS:]
     if user_id:
         capabilities = await get_user_integration_capabilities(user_id)
         tool_names = capabilities.get("tool_names", [])
@@ -178,21 +195,10 @@ def _delegated_to_executor(messages: list[AnyMessage]) -> bool:
     return False
 
 
-# Bounded follow-up context: the one-shot needs the recent exchange, not
-# megabytes. A giant executor result (up to the 64k output cap) previously
-# flowed verbatim into the follow-up request — measured: a 65k-token follow-up
-# after a maxed-out executor turn, ~2% cache hit. Capping the context keeps
-# the suggestion call small (and its shared prefix meaningful). The NEWEST
-# exchange is what follow-ups react to, so the cap keeps the tail.
-_FOLLOW_UP_CONTEXT_MAX_CHARS = 6_000
-
-
 def _pretty_print_messages(messages: list[AnyMessage], ignore_system_messages: bool = True) -> str:
     pretty = ""
     for message in messages:
         if ignore_system_messages and isinstance(message, SystemMessage):
             continue
         pretty += message.pretty_repr()
-    if len(pretty) > _FOLLOW_UP_CONTEXT_MAX_CHARS:
-        pretty = pretty[-_FOLLOW_UP_CONTEXT_MAX_CHARS:]
     return pretty

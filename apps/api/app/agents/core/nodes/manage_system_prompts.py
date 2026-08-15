@@ -33,6 +33,7 @@ from langchain_core.messages import AnyMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.store.base import BaseStore
 
+from app.agents.llm.types import LLMProviderName
 from app.constants.log_tags import LogTag
 from app.helpers.message_helpers import (
     DYNAMIC_CONTEXT_MARKER,
@@ -54,10 +55,16 @@ from shared.py.wide_events import log
 # the prompt (after the whole conversation). The byte-stable prefix then
 # becomes ``[static, dynamic_stable, ...conversation]`` and the provider's
 # implicit prefix cache covers the conversation — measured 97% hit rate vs
-# 83% with the leading-block layout (scripts/measure_llm_cache.py). With the
-# volatile slots between the stable block and the conversation, the entire
-# conversation re-sends uncached on every turn.
-TAIL_VOLATILE_PROVIDERS: frozenset[str] = frozenset({"openrouter", "custom"})
+# 83% with the leading-block layout. With the volatile slots between the
+# stable block and the conversation, the entire conversation re-sends
+# uncached on every turn.
+#
+# Keyed on the LLMProviderName members the ``provider`` configurable is
+# stamped from (see plan_model._pin_model), not a literal string set that can
+# silently drift out of sync with the enum.
+TAIL_VOLATILE_PROVIDERS: frozenset[LLMProviderName] = frozenset(
+    {LLMProviderName.OPENROUTER, LLMProviderName.CUSTOM}
+)
 
 
 def _has_marker(msg: AnyMessage, name: str) -> bool:

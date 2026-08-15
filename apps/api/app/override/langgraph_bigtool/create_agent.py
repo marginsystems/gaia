@@ -324,6 +324,15 @@ def create_agent(
                 if callable(fallback) and not isinstance(fallback, Runnable)
                 else fallback
             )
+            # Bind the sticky-routing key here too: ainvoke_llm only binds it
+            # on the FIRST fallback (inside _resolve_fallback); on every later
+            # call in this run this resolved fallback IS the primary and would
+            # otherwise reach the provider without the conversation's
+            # session_id — OpenRouter may then rotate the upstream per call
+            # and the fallback model's prompt cache can't chain for the rest
+            # of the run.
+            if session_id and primary_for_call is not None:
+                primary_for_call = primary_for_call.bind(session_id=session_id)
             fallback_for_call = None
         else:
             primary_for_call = llm_with_tools
